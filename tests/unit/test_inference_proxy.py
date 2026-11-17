@@ -68,6 +68,19 @@ class FakeVLLM(BaseHTTPRequestHandler):
                     self.server.aborted.set()
                     return
             self._send(200, {"choices": [{"message": {"content": "slow"}}]})
+        elif mode == "chunked":  # how vLLM (uvicorn) really streams: HTTP/1.1 chunked
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("transfer-encoding", "chunked")
+            self.end_headers()
+            for word in ("one", "two", "three", "[DONE]"):
+                payload = (f"data: {word}\n\n").encode()
+                self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+                self.wfile.flush()
+                time.sleep(0.05)
+            self.wfile.write(b"0\r\n\r\n")
+            self.close_connection = True
         elif mode == "stream":
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
@@ -173,6 +186,14 @@ def test_a_stream_is_relayed_as_it_arrives(node):
     assert text.count("data: ") == 4 and text.rstrip().endswith("data: [DONE]")
     for word in ("one", "two", "three"):
         assert word in text
+
+
+def test_a_chunked_stream_is_relayed_unchunked(node):
+    with TestClient(node[0]).stream("POST", "/inference/dep-1/v1/chat/completions", headers=AUTH,
+                                   json={"model": "m", "messages": [], "mode": "chunked"}) as res:
+        assert res.status_code == 200
+        text = "".join(res.iter_text())
+    assert text == "data: one\n\ndata: two\n\ndata: three\n\ndata: [DONE]\n\n"
 
 
 def test_a_long_request_never_blocks_the_rest_of_the_node(node, vllm):
