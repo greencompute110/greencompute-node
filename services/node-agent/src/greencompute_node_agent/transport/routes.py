@@ -179,16 +179,37 @@ def chat_completions(
 
 
 @router.get("/inference/{deployment_id}/healthz")
-def inference_healthz(
+async def inference_healthz(
     deployment_id: str,
     x_agent_auth: str | None = Header(default=None, alias="X-Agent-Auth"),
 ) -> dict:
-    """Health check for a specific inference runtime."""
+    """Whether this inference runtime can serve: it is ready here AND its
+    model server (vLLM) answers its own health check. The gateway probes
+    this before routing to a deployment and after a request to it fails,
+    and counts it toward FAILED (then a replacement) only when it fails, so
+    it has to see a crashed model server, not just this agent's record."""
     validate_auth(x_agent_auth, _cfg(), sensitive=False)
-    runtime = _svc().repository.get_runtime(deployment_id)
+    runtime = await asyncio.to_thread(_svc().repository.get_runtime, deployment_id)
     if runtime is None or runtime.status != "ready" or not runtime.runtime_url:
         raise HTTPException(status_code=503, detail="not ready")
+    if not await _model_server_healthy(runtime):
+        raise HTTPException(status_code=503, detail="the model server isn't answering its health check")
     return {"status": "ok", "deployment_id": deployment_id}
+
+
+async def _model_server_healthy(runtime: Any) -> bool:
+    backend = getattr(_svc(), "inference_backend", None)
+    if backend is None:
+        return True
+    loop = asyncio.get_running_loop()
+    try:
+        result = await asyncio.wait_for(
+            loop.run_in_executor(_HEALTH_POOL, backend.health, runtime), MODEL_HEALTH_TIMEOUT_SECONDS)
+    except Exception:  # noqa: BLE001 - a timeout, or the backend raising: not healthy
+        return False
+    if not isinstance(result, dict):
+        return bool(result)
+    return bool(result.get("healthy", result.get("status") == "ok"))
 
 
 @router.post("/pods/{deployment_id}/exec")
@@ -458,10 +479,15 @@ INFERENCE_PROXY_TIMEOUT_SECONDS = float(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_
 #: Requests to model servers in flight at once; more wait for a free thread
 #: (never on the event loop).
 INFERENCE_PROXY_THREADS = int(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_THREADS", "64"))
+#: The model server's own health check, for /inference/{id}/healthz: under
+#: the gateway's 2 s probe timeout, so the answer arrives in time.
+MODEL_HEALTH_TIMEOUT_SECONDS = 1.5
 #: Reads of a response body, at most this many bytes at a time.
 _READ_CHUNK = 64 * 1024
 
 _UPSTREAM_POOL = ThreadPoolExecutor(max_workers=INFERENCE_PROXY_THREADS, thread_name_prefix="inference-proxy")
+# Its own threads, so a busy proxy can't make a healthy model look dead.
+_HEALTH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="model-health")
 
 
 async def _on_proxy_thread(fn: Any, *args: Any) -> Any:

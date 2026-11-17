@@ -235,6 +235,25 @@ def test_a_caller_who_hangs_up_stops_the_models_work(node, vllm):
     assert took < 2.0
 
 
+def test_health_follows_the_model_server(node, vllm):
+    client = TestClient(node[0])
+    assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 200
+    vllm.health = "dead"
+    res = client.get("/inference/dep-1/healthz", headers=AUTH)
+    assert res.status_code == 503 and "health check" in res.json()["detail"]
+    # An agent record alone ("ready") isn't enough when vLLM is gone.
+    assert client.get("/inference/dep-gone/healthz", headers=AUTH).status_code == 503
+    assert client.get("/inference/dep-starting/healthz", headers=AUTH).status_code == 503
+
+
+def test_a_slow_health_check_is_unhealthy_in_time_for_the_gateways_probe(node, vllm):
+    vllm.health = "slow"
+    started = time.monotonic()
+    res = TestClient(node[0]).get("/inference/dep-1/healthz", headers=AUTH)
+    assert res.status_code == 503
+    assert time.monotonic() - started < 2.0  # the gateway's probe gives up at 2 s
+
+
 @pytest.mark.parametrize("status, expected", [(400, 400), (422, 422), (500, 502), (None, 502)])
 def test_the_agent_chat_alias_keeps_a_4xx_and_runs_off_the_event_loop(node, status, expected):
     app, svc = node
