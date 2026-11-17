@@ -389,3 +389,42 @@ def test_the_agent_chat_alias_keeps_a_4xx_and_runs_off_the_event_loop(node, stat
     assert res.status_code == expected
     import inspect
     assert not inspect.iscoroutinefunction(routes.chat_completions)
+
+
+def test_one_model_cant_take_every_proxy_thread(node, monkeypatch):
+    """Review H3: with every proxy thread held by one model's long requests,
+    every other model on the machine waited. Each model now has its own cap;
+    over it, 503 model_busy at once (the gateway tries another replica)."""
+    app, _ = node
+    monkeypatch.setattr(routes, "INFERENCE_PER_MODEL_IN_FLIGHT", 2)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://node", timeout=10) as client:
+            def post(dep, mode):
+                return client.post(f"/inference/{dep}/v1/chat/completions", headers=AUTH,
+                                   json={"model": "m", "messages": [], "mode": mode})
+            slow = [asyncio.create_task(post("dep-1", "slow")) for _ in range(2)]
+            await asyncio.sleep(0.3)
+            started = time.monotonic()
+            third = await post("dep-1", "ok")
+            other = await post("dep-2", "ok")
+            took = time.monotonic() - started
+            return third, other, took, [r.status_code for r in await asyncio.gather(*slow)]
+
+    third, other, took, slow = asyncio.run(scenario())
+    assert third.status_code == 503 and third.headers["x-gc-node-error"] == "model_busy"
+    assert third.headers["retry-after"] == "2"
+    assert other.status_code == 200 and took < 1.5
+    assert slow == [200, 200]
+    assert routes._IN_FLIGHT == {}  # every place given back
+
+
+def test_a_streams_place_is_given_back_when_it_ends(node):
+    with TestClient(node[0]) as client:
+        with client.stream("POST", "/inference/dep-1/v1/chat/completions", headers=AUTH,
+                           json={"model": "m", "messages": [], "mode": "chunked"}) as res:
+            "".join(res.iter_text())
+    import gc
+    gc.collect()
+    assert routes._IN_FLIGHT == {}

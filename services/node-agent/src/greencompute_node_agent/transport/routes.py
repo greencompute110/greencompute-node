@@ -9,7 +9,9 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
+import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -540,6 +542,12 @@ async def _terminal_session(websocket: WebSocket, term: Any) -> None:
 #: is given up. Above the gateway's own limit (120 s), so the gateway decides
 #: when a caller's request times out; this only ends ones nobody waits for.
 INFERENCE_PROXY_TIMEOUT_SECONDS = float(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_TIMEOUT_SECONDS", "600"))
+#: Requests in progress to one deployment's model server at once; more get a
+#: 503 (model_busy, Retry-After) at once, so one model can't take all the
+#: proxy threads below (and with them every other model on the machine).
+INFERENCE_PER_MODEL_IN_FLIGHT = int(os.getenv("GREENCOMPUTE_INFERENCE_PER_MODEL_IN_FLIGHT", "64"))
+_IN_FLIGHT: dict[str, int] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
 #: Requests to model servers in flight at once, every model on the machine
 #: together (a stream holds its thread while it runs); more wait for a free
 #: thread, never on the event loop. vLLM itself batches up to 256 per model.
@@ -589,14 +597,17 @@ class _ModelRequest:
     def open(self) -> http.client.HTTPResponse:
         cls = http.client.HTTPSConnection if self._https else http.client.HTTPConnection
         conn = cls(self._host, self._port, timeout=self._timeout)
-        conn.connect()
-        self._sock = conn.sock
-        if self._aborted:
-            conn.close()
-            raise ConnectionAbortedError("the caller went away")
-        conn.request("POST", self._path, body=self._body,
-                     headers={"content-type": "application/json", "connection": "close"})
-        return conn.getresponse()
+        try:
+            conn.connect()
+            self._sock = conn.sock
+            if self._aborted:
+                raise ConnectionAbortedError("the caller went away")
+            conn.request("POST", self._path, body=self._body,
+                         headers={"content-type": "application/json", "connection": "close"})
+            return conn.getresponse()
+        except BaseException:
+            conn.close()  # never leave the socket open behind a failed request
+            raise
 
     @property
     def aborted(self) -> bool:
@@ -628,15 +639,48 @@ def _read_all(resp: http.client.HTTPResponse) -> bytes:
         resp.close()
 
 
-def _node_error(status: int, reason: str, message: str) -> JSONResponse:
+def _node_error(status: int, reason: str, message: str, headers: dict | None = None) -> JSONResponse:
     """An error this agent answers for the model server (it couldn't be
-    reached, or went silent). `X-GC-Node-Error` tells the gateway it wasn't
-    the model server's own answer."""
+    reached, went silent, or has as many requests as it takes).
+    `X-GC-Node-Error` tells the gateway it wasn't the model server's own
+    answer."""
     return JSONResponse({"detail": message, "reason": reason}, status_code=status,
-                        headers={"X-GC-Node-Error": reason})
+                        headers={"X-GC-Node-Error": reason, **(headers or {})})
 
 
-async def _relay(resp: http.client.HTTPResponse, upstream: _ModelRequest):
+class _InFlight:
+    """One request in progress to a deployment's model server; release() is
+    idempotent."""
+
+    def __init__(self, deployment_id: str) -> None:
+        self.deployment_id = deployment_id
+        self._released = False
+
+    def release(self) -> None:
+        with _IN_FLIGHT_LOCK:
+            if self._released:
+                return
+            self._released = True
+            left = _IN_FLIGHT.get(self.deployment_id, 1) - 1
+            if left > 0:
+                _IN_FLIGHT[self.deployment_id] = left
+            else:
+                _IN_FLIGHT.pop(self.deployment_id, None)
+
+
+def _claim_in_flight(deployment_id: str) -> _InFlight | None:
+    """A place for one more request to this deployment, or None when it has
+    INFERENCE_PER_MODEL_IN_FLIGHT already: one model can't take every proxy
+    thread on the machine (and so every other model's requests)."""
+    with _IN_FLIGHT_LOCK:
+        held = _IN_FLIGHT.get(deployment_id, 0)
+        if held >= INFERENCE_PER_MODEL_IN_FLIGHT:
+            return None
+        _IN_FLIGHT[deployment_id] = held + 1
+    return _InFlight(deployment_id)
+
+
+async def _relay(resp: http.client.HTTPResponse, upstream: _ModelRequest, slot: _InFlight | None = None):
     """A streamed answer, passed on as it arrives. Each read waits on a proxy
     thread; when the caller hangs up, Starlette cancels this, and the
     `finally` stops the model's work on it. If the model server drops the
@@ -657,6 +701,8 @@ async def _relay(resp: http.client.HTTPResponse, upstream: _ModelRequest):
     finally:
         upstream.abort()
         resp.close()
+        if slot is not None:
+            slot.release()
 
 
 @router.post("/inference/{deployment_id}/v1/chat/completions")
@@ -683,6 +729,22 @@ async def inference_proxy(
     runtime = await asyncio.to_thread(_svc().repository.get_runtime, deployment_id)
     if runtime is None or runtime.status != "ready" or not runtime.runtime_url:
         raise HTTPException(status_code=404, detail="inference runtime not found or not ready")
+    slot = _claim_in_flight(deployment_id)
+    if slot is None:
+        return _node_error(503, "model_busy",
+                           f"this model has {INFERENCE_PER_MODEL_IN_FLIGHT} requests in progress, the most at once",
+                           {"Retry-After": "2"})
+    handed_off = False
+    try:
+        response = await _proxy(req, runtime, slot)
+        handed_off = isinstance(response, StreamingResponse)
+        return response
+    finally:
+        if not handed_off:
+            slot.release()
+
+
+async def _proxy(req: Request, runtime: Any, slot: _InFlight) -> Response:
     body = await req.body()
     upstream = _ModelRequest(f"{runtime.runtime_url}/v1/chat/completions", body, INFERENCE_PROXY_TIMEOUT_SECONDS)
     watcher = asyncio.create_task(_abort_when_caller_leaves(req, upstream))
@@ -712,7 +774,10 @@ async def inference_proxy(
         watcher.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await watcher
-    return StreamingResponse(_relay(resp, upstream), status_code=resp.status, media_type=content_type)
+    relay = _relay(resp, upstream, slot)
+    # Freed when the stream ends, or if it is dropped without being read.
+    weakref.finalize(relay, slot.release)
+    return StreamingResponse(relay, status_code=resp.status, media_type=content_type)
 
 
 @router.get("/agent/v1/deployments/{deployment_id}/ssh")
