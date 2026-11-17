@@ -68,6 +68,17 @@ class FakeVLLM(BaseHTTPRequestHandler):
                     self.server.aborted.set()
                     return
             self._send(200, {"choices": [{"message": {"content": "slow"}}]})
+        elif mode == "dies":  # the engine crashes partway through a streamed answer
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("transfer-encoding", "chunked")
+            self.end_headers()
+            payload = b"data: one\n\n"
+            self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+            self.wfile.write(b"40\r\ndata: par")  # a chunk cut off, then the connection drops
+            self.wfile.flush()
+            self.close_connection = True
         elif mode == "chunked":  # how vLLM (uvicorn) really streams: HTTP/1.1 chunked
             self.protocol_version = "HTTP/1.1"
             self.send_response(200)
@@ -109,7 +120,14 @@ def vllm():
 class FakeBackend:
     """DockerInferenceBackend.health's contract: GET {runtime_url}/health."""
 
+    def __init__(self):
+        self.hung_checks = 0
+
     def health(self, runtime):
+        if runtime.metadata.get("hung"):  # a model server whose /health never answers
+            self.hung_checks += 1
+            time.sleep(4)
+            return {"status": "unhealthy", "healthy": False}
         try:
             with urllib_request.urlopen(f"{runtime.runtime_url}/health", timeout=5.0) as resp:  # noqa: S310
                 return {"status": "ok", "healthy": resp.status == 200}
@@ -124,6 +142,8 @@ def node(vllm):
         "dep-1": SimpleNamespace(status="ready", runtime_url=url, metadata={}),
         "dep-gone": SimpleNamespace(status="ready", runtime_url="http://127.0.0.1:9", metadata={}),
         "dep-starting": SimpleNamespace(status="starting", runtime_url=url, metadata={}),
+        "dep-hung": SimpleNamespace(deployment_id="dep-hung", status="ready", runtime_url=url,
+                                    metadata={"hung": True}),
     }
     svc = SimpleNamespace(repository=SimpleNamespace(get_runtime=runtimes.get), inference_backend=FakeBackend())
     settings = SimpleNamespace(agent_auth_secret=SECRET, inference_auth_secret=None, compute_auth_secret=None)
@@ -265,6 +285,36 @@ def test_health_follows_the_model_server(node, vllm):
     # An agent record alone ("ready") isn't enough when vLLM is gone.
     assert client.get("/inference/dep-gone/healthz", headers=AUTH).status_code == 503
     assert client.get("/inference/dep-starting/healthz", headers=AUTH).status_code == 503
+
+
+def test_one_hung_model_server_doesnt_make_the_others_look_dead(node):
+    """The gateway probes before every request. A model server whose /health
+    hangs ties up one health check at a time, so the other models' probes
+    still answer (a full pool made them all 503, and FAILED after three)."""
+    app, svc = node
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://node") as client:
+            hung = [client.get("/inference/dep-hung/healthz", headers=AUTH) for _ in range(40)]
+            hung_task = asyncio.gather(*hung)
+            await asyncio.sleep(0.2)
+            healthy = await asyncio.gather(*[client.get("/inference/dep-1/healthz", headers=AUTH) for _ in range(5)])
+            return [r.status_code for r in await hung_task], [r.status_code for r in healthy]
+
+    hung, healthy = asyncio.run(scenario())
+    assert set(hung) == {503}
+    assert healthy == [200] * 5
+    assert svc.inference_backend.hung_checks == 1  # 40 probes, one check
+
+
+def test_a_model_server_that_dies_mid_stream_breaks_the_stream(node):
+    """Ending it cleanly looked like a finished answer: the gateway billed it
+    as a success and cleared the model's failure count."""
+    with pytest.raises(Exception):  # noqa: B017 - the connection breaks (the exact error is the client's)
+        with TestClient(node[0]).stream("POST", "/inference/dep-1/v1/chat/completions", headers=AUTH,
+                                       json={"model": "m", "messages": [], "mode": "dies"}) as res:
+            "".join(res.iter_text())
 
 
 def test_a_slow_health_check_is_unhealthy_in_time_for_the_gateways_probe(node, vllm):

@@ -1009,7 +1009,7 @@ class DockerInferenceBackend(InferenceBackend):
             "updated_at": utcnow(),
         })
 
-    def health(self, runtime: UnifiedRuntimeRecord) -> dict[str, Any]:
+    def health(self, runtime: UnifiedRuntimeRecord, timeout: float = 5.0) -> dict[str, Any]:
         # A worker rank has no HTTP endpoint by design; its liveness is whether
         # its container (and so its Ray session) is still up.
         if is_worker_runtime(runtime.metadata):
@@ -1021,7 +1021,7 @@ class DockerInferenceBackend(InferenceBackend):
         try:
             target = f"{runtime.runtime_url}/health"
             req = request.Request(target, method="GET")
-            with request.urlopen(req, timeout=5.0) as resp:  # noqa: S310
+            with request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
                 return {"status": "ok", "healthy": True, "backend": self.backend_name}
         except (HTTPError, URLError, TimeoutError):
             return {"status": "unhealthy", "healthy": False}

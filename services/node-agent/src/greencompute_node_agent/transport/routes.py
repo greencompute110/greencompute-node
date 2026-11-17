@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import inspect
 import json
 import logging
 import os
@@ -197,19 +198,42 @@ async def inference_healthz(
     return {"status": "ok", "deployment_id": deployment_id}
 
 
-async def _model_server_healthy(runtime: Any) -> bool:
-    backend = getattr(_svc(), "inference_backend", None)
-    if backend is None:
-        return True
-    loop = asyncio.get_running_loop()
+#: The health check of each deployment's model server that is running now.
+#: Probes of one deployment share it, so a hung model server ties up one
+#: health thread, never all of them: the gateway probes before every request,
+#: and a full pool made every other model on the machine look dead.
+_HEALTH_CHECKS: dict[str, asyncio.Future] = {}
+
+
+def _check_health(backend: Any, runtime: Any) -> bool:
     try:
-        result = await asyncio.wait_for(
-            loop.run_in_executor(_HEALTH_POOL, backend.health, runtime), MODEL_HEALTH_TIMEOUT_SECONDS)
-    except Exception:  # noqa: BLE001 - a timeout, or the backend raising: not healthy
+        if "timeout" in inspect.signature(backend.health).parameters:
+            result = backend.health(runtime, timeout=MODEL_HEALTH_TIMEOUT_SECONDS)
+        else:
+            result = backend.health(runtime)
+    except Exception:  # noqa: BLE001 - the backend raising: not healthy
         return False
     if not isinstance(result, dict):
         return bool(result)
     return bool(result.get("healthy", result.get("status") == "ok"))
+
+
+async def _model_server_healthy(runtime: Any) -> bool:
+    backend = getattr(_svc(), "inference_backend", None)
+    if backend is None:
+        return True
+    key = getattr(runtime, "deployment_id", None) or str(id(runtime))
+    loop = asyncio.get_running_loop()
+    check = _HEALTH_CHECKS.get(key)
+    if check is None or check.done() or check.get_loop() is not loop:
+        check = loop.run_in_executor(_HEALTH_POOL, _check_health, backend, runtime)
+        _HEALTH_CHECKS[key] = check
+        check.add_done_callback(lambda done, key=key: _HEALTH_CHECKS.pop(key, None)
+                                if _HEALTH_CHECKS.get(key) is done else None)
+    try:
+        return await asyncio.wait_for(asyncio.shield(check), MODEL_HEALTH_TIMEOUT_SECONDS)
+    except Exception:  # noqa: BLE001 - too slow: not healthy
+        return False
 
 
 @router.post("/pods/{deployment_id}/exec")
@@ -487,12 +511,16 @@ MODEL_HEALTH_TIMEOUT_SECONDS = 1.5
 _READ_CHUNK = 64 * 1024
 
 _UPSTREAM_POOL = ThreadPoolExecutor(max_workers=INFERENCE_PROXY_THREADS, thread_name_prefix="inference-proxy")
-# Its own threads, so a busy proxy can't make a healthy model look dead.
-_HEALTH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="model-health")
+# Reads of answers already streaming: their own threads, so requests waiting
+# on long completions can't stall streams that are under way.
+_STREAM_POOL = ThreadPoolExecutor(max_workers=INFERENCE_PROXY_THREADS, thread_name_prefix="inference-stream")
+# Health checks: their own threads too, so a busy proxy can't make a healthy
+# model look dead.
+_HEALTH_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="model-health")
 
 
-async def _on_proxy_thread(fn: Any, *args: Any) -> Any:
-    return await asyncio.get_running_loop().run_in_executor(_UPSTREAM_POOL, fn, *args)
+async def _on_proxy_thread(fn: Any, *args: Any, pool: ThreadPoolExecutor = _UPSTREAM_POOL) -> Any:
+    return await asyncio.get_running_loop().run_in_executor(pool, fn, *args)
 
 
 class _ModelRequest:
@@ -522,6 +550,10 @@ class _ModelRequest:
         conn.request("POST", self._path, body=self._body,
                      headers={"content-type": "application/json", "connection": "close"})
         return conn.getresponse()
+
+    @property
+    def aborted(self) -> bool:
+        return self._aborted
 
     def abort(self) -> None:
         self._aborted = True
@@ -560,13 +592,18 @@ def _node_error(status: int, reason: str, message: str) -> JSONResponse:
 async def _relay(resp: http.client.HTTPResponse, upstream: _ModelRequest):
     """A streamed answer, passed on as it arrives. Each read waits on a proxy
     thread; when the caller hangs up, Starlette cancels this, and the
-    `finally` stops the model's work on it."""
+    `finally` stops the model's work on it. If the model server drops the
+    stream partway, the error is raised, so the caller's connection breaks
+    too: ending it cleanly made a crashed model look like a finished answer."""
     try:
         while True:
             try:
-                chunk = await _on_proxy_thread(resp.read1, _READ_CHUNK)
+                chunk = await _on_proxy_thread(resp.read1, _READ_CHUNK, pool=_STREAM_POOL)
             except (OSError, http.client.HTTPException, ValueError):
-                break  # the model server dropped the stream (or it was aborted)
+                if upstream.aborted:
+                    break  # we hung up on it ourselves
+                logger.warning("model server dropped a stream partway")
+                raise
             if not chunk:
                 break
             yield chunk
