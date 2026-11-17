@@ -476,9 +476,10 @@ async def _terminal_session(websocket: WebSocket, term: Any) -> None:
 #: is given up. Above the gateway's own limit (120 s), so the gateway decides
 #: when a caller's request times out; this only ends ones nobody waits for.
 INFERENCE_PROXY_TIMEOUT_SECONDS = float(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_TIMEOUT_SECONDS", "600"))
-#: Requests to model servers in flight at once; more wait for a free thread
-#: (never on the event loop).
-INFERENCE_PROXY_THREADS = int(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_THREADS", "64"))
+#: Requests to model servers in flight at once, every model on the machine
+#: together (a stream holds its thread while it runs); more wait for a free
+#: thread, never on the event loop. vLLM itself batches up to 256 per model.
+INFERENCE_PROXY_THREADS = int(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_THREADS", "256"))
 #: The model server's own health check, for /inference/{id}/healthz: under
 #: the gateway's 2 s probe timeout, so the answer arrives in time.
 MODEL_HEALTH_TIMEOUT_SECONDS = 1.5
