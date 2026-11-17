@@ -213,9 +213,9 @@ async def inference_healthz(
 _HEALTH_CHECKS: dict[str, asyncio.Future] = {}
 
 
-#: Since when each deployment's model server has been answering its health
-#: check too slowly (busy); past MODEL_BUSY_LIMIT_SECONDS of that it is down.
-_BUSY_SINCE: dict[str, float] = {}
+#: Each deployment's busy streak: (since, last busy answer). Busy without a
+#: break for MODEL_BUSY_LIMIT_SECONDS is down.
+_BUSY_SINCE: dict[str, tuple[float, float]] = {}
 #: Each deployment's last finished health check: (state, when). A probe that
 #: gives up waiting on a running check uses it when it is recent and "down".
 _LAST_CHECK: dict[str, tuple[str, float]] = {}
@@ -258,6 +258,8 @@ async def _model_server_state(runtime: Any) -> str:
                 _HEALTH_CHECKS.pop(key, None)
             if not done.cancelled() and done.exception() is None:
                 _LAST_CHECK[key] = (done.result(), time.monotonic())
+                if done.result() == "ok":
+                    _BUSY_SINCE.pop(key, None)  # it answered in time after all: the streak is over
         check.add_done_callback(finished)
     try:
         state = await asyncio.wait_for(asyncio.shield(check), MODEL_HEALTH_TIMEOUT_SECONDS)
@@ -272,7 +274,10 @@ async def _model_server_state(runtime: Any) -> str:
     if state != "busy":
         _BUSY_SINCE.pop(key, None)
         return state
-    since = _BUSY_SINCE.setdefault(key, now)
+    since, last = _BUSY_SINCE.get(key, (now, now))
+    if now - last > MODEL_BUSY_STREAK_GAP_SECONDS:
+        since = now  # the last busy answer was long ago: a new streak
+    _BUSY_SINCE[key] = (since, now)
     if MODEL_BUSY_LIMIT_SECONDS and now - since > MODEL_BUSY_LIMIT_SECONDS:
         return "down"
     return "busy"
@@ -545,7 +550,9 @@ INFERENCE_PROXY_TIMEOUT_SECONDS = float(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_
 #: Requests in progress to one deployment's model server at once; more get a
 #: 503 (model_busy, Retry-After) at once, so one model can't take all the
 #: proxy threads below (and with them every other model on the machine).
-INFERENCE_PER_MODEL_IN_FLIGHT = int(os.getenv("GREENCOMPUTE_INFERENCE_PER_MODEL_IN_FLIGHT", "64"))
+#: 256 is vLLM's own default batch (max_num_seqs), so nothing a model would
+#: run at once is turned away; 0 turns the cap off.
+INFERENCE_PER_MODEL_IN_FLIGHT = int(os.getenv("GREENCOMPUTE_INFERENCE_PER_MODEL_IN_FLIGHT", "256"))
 _IN_FLIGHT: dict[str, int] = {}
 _IN_FLIGHT_LOCK = threading.Lock()
 #: Requests to model servers in flight at once, every model on the machine
@@ -561,7 +568,10 @@ MODEL_HEALTH_TIMEOUT_SECONDS = 1.5
 MODEL_HEALTH_CHECK_SECONDS = 10.0
 #: Busy this long without a break (a model server that accepts connections
 #: but never answers) counts as down; 0 never does.
-MODEL_BUSY_LIMIT_SECONDS = float(os.getenv("GREENCOMPUTE_MODEL_BUSY_LIMIT_SECONDS", "300"))
+MODEL_BUSY_LIMIT_SECONDS = float(os.getenv("GREENCOMPUTE_MODEL_BUSY_LIMIT_SECONDS", "120"))
+#: A busy streak whose last busy answer is older than this has ended (nobody
+#: asked in between, or it answered): the next busy one starts a new streak.
+MODEL_BUSY_STREAK_GAP_SECONDS = 30.0
 #: Reads of a response body, at most this many bytes at a time.
 _READ_CHUNK = 64 * 1024
 
@@ -674,7 +684,7 @@ def _claim_in_flight(deployment_id: str) -> _InFlight | None:
     thread on the machine (and so every other model's requests)."""
     with _IN_FLIGHT_LOCK:
         held = _IN_FLIGHT.get(deployment_id, 0)
-        if held >= INFERENCE_PER_MODEL_IN_FLIGHT:
+        if INFERENCE_PER_MODEL_IN_FLIGHT > 0 and held >= INFERENCE_PER_MODEL_IN_FLIGHT:
             return None
         _IN_FLIGHT[deployment_id] = held + 1
     return _InFlight(deployment_id)
@@ -777,7 +787,25 @@ async def _proxy(req: Request, runtime: Any, slot: _InFlight) -> Response:
     relay = _relay(resp, upstream, slot)
     # Freed when the stream ends, or if it is dropped without being read.
     weakref.finalize(relay, slot.release)
-    return StreamingResponse(relay, status_code=resp.status, media_type=content_type)
+    return _ClosingStreamingResponse(relay, status_code=resp.status, media_type=content_type)
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """Always closes its body when done, a caller hanging up included:
+    Starlette leaves an unfinished one to the garbage collector, and one in a
+    reference cycle would keep the model server working (and the in-flight
+    place taken) for nobody."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if aclose is not None:
+                import anyio
+
+                with anyio.CancelScope(shield=True), suppress(Exception):
+                    await aclose()
 
 
 @router.get("/agent/v1/deployments/{deployment_id}/ssh")

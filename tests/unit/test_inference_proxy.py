@@ -428,3 +428,49 @@ def test_a_streams_place_is_given_back_when_it_ends(node):
     import gc
     gc.collect()
     assert routes._IN_FLIGHT == {}
+
+
+def test_one_busy_probe_after_a_quiet_gap_is_busy_not_down(node, vllm, monkeypatch):
+    """Review round 2, M1: a busy streak's start stayed until a probe that
+    wasn't busy, so one busy probe minutes after a burst read as busy for
+    minutes: down. A check that ends "ok" ends the streak, and so does a
+    gap of more than 30 s since the last busy answer."""
+    from types import SimpleNamespace
+
+    with TestClient(node[0]) as client:
+        vllm.health = "stall"  # /health takes 1.7 s: busy, then answers
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).json()["status"] == "busy"
+        time.sleep(2.0)  # that check finishes "ok"
+        real = time.monotonic
+        monkeypatch.setattr(routes, "time", SimpleNamespace(monotonic=lambda: real() + 400))  # 400 s of quiet
+        res = client.get("/inference/dep-1/healthz", headers=AUTH)
+        assert res.status_code == 200 and res.json()["status"] == "busy"
+
+
+def test_a_busy_streak_ends_after_a_gap_even_without_an_answer(node, vllm, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(routes, "MODEL_BUSY_LIMIT_SECONDS", 60.0)
+    vllm.health = "hang"  # every check runs out of time: busy
+    offset = [0.0]
+    real = time.monotonic
+    monkeypatch.setattr(routes, "time", SimpleNamespace(monotonic=lambda: real() + offset[0]))
+    with TestClient(node[0]) as client:
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 200
+        offset[0] = 400.0  # nobody asked for 400 s
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 200  # a new streak
+        for later in (425.0, 450.0):  # asked every 25 s, busy each time
+            offset[0] = later
+            assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 200
+        offset[0] = 470.0  # busy without a break for 70 s, past the 60 s limit: down
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 503
+
+
+def test_the_per_model_cap_is_256_and_0_turns_it_off(node, monkeypatch):
+    assert routes.INFERENCE_PER_MODEL_IN_FLIGHT == 256  # vLLM's own max_num_seqs
+    monkeypatch.setattr(routes, "INFERENCE_PER_MODEL_IN_FLIGHT", 0)
+    slots = [routes._claim_in_flight("dep-x") for _ in range(1000)]
+    assert all(slot is not None for slot in slots)
+    for slot in slots:
+        slot.release()
+    assert routes._IN_FLIGHT == {}
