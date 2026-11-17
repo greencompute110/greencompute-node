@@ -16,6 +16,7 @@ from greencompute_protocol import UnifiedRuntimeRecord, WorkloadSpec
 from greencompute_protocol.ssh_host_keys import clean_ssh_host_keys
 from greencompute_node_agent.domain.disk import DiskMode
 from greencompute_node_agent.domain.gpu_docker import gpu_docker_flags
+from greencompute_node_agent.domain.subprocess_errors import describe_failure
 
 # Path to the SSH bootstrap entrypoint script (mounted into every pod container)
 _ENTRYPOINT_PATH = Path(__file__).resolve().parents[4] / "infra" / "docker" / "entrypoint.sh"
@@ -361,7 +362,7 @@ class ProcessPodBackend(PodBackend):
             container_id = result.stdout.strip()
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             raise PodError(
-                f"docker not available: {exc}",
+                describe_failure(exc, "docker run"),  # never str(exc): argv holds every -e VAR=value
                 failure_class="pod_start_failure",
                 stage="start_pod",
             ) from exc
@@ -636,7 +637,7 @@ class ProcessPodBackend(PodBackend):
                     )
             except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
                 raise PodError(
-                    f"docker not available: {exc}",
+                    describe_failure(exc, "docker start"),
                     failure_class="pod_resume_failure",
                     stage="resume_pod",
                 ) from exc
@@ -683,7 +684,7 @@ class ProcessPodBackend(PodBackend):
             return result.stdout
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             raise PodError(
-                f"exec failed: {exc}",
+                describe_failure(exc, "exec"),  # the command may carry the renter's secrets
                 failure_class="pod_exec_failure",
                 stage="exec_command",
             ) from exc
