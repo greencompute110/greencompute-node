@@ -21,7 +21,7 @@ fastapi = pytest.importorskip("fastapi")
 httpx = pytest.importorskip("httpx")
 
 from fastapi.testclient import TestClient  # noqa: E402
-from greencompute_node_agent.domain.inference import InferenceRuntimeError  # noqa: E402
+from greencompute_node_agent.domain.inference import DockerInferenceBackend, InferenceRuntimeError  # noqa: E402
 from greencompute_node_agent.transport import routes  # noqa: E402
 
 SECRET = "node-secret-for-tests"
@@ -45,9 +45,12 @@ class FakeVLLM(BaseHTTPRequestHandler):
 
     def do_GET(self):
         mode = self.server.health
-        if mode == "slow":
-            time.sleep(3)
-        self._send(200 if mode in ("ok", "slow") else 500, {"ok": mode == "ok"})
+        self.server.health_hits += 1
+        if mode == "stall":  # vLLM's event loop busy for a moment (a huge prompt, images)
+            time.sleep(1.7)
+        elif mode == "hang":  # accepts the connection, never answers in time
+            time.sleep(4)
+        self._send(200 if mode in ("ok", "stall", "hang") else 500, {"ok": mode == "ok"})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -109,7 +112,7 @@ class FakeVLLM(BaseHTTPRequestHandler):
 def vllm():
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeVLLM)
     server.daemon_threads = True
-    server.health, server.seen, server.aborted = "ok", [], threading.Event()
+    server.health, server.health_hits, server.seen, server.aborted = "ok", 0, [], threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server
@@ -117,35 +120,44 @@ def vllm():
     server.server_close()
 
 
-class FakeBackend:
-    """DockerInferenceBackend.health's contract: GET {runtime_url}/health."""
-
-    def __init__(self):
-        self.hung_checks = 0
-
-    def health(self, runtime):
-        if runtime.metadata.get("hung"):  # a model server whose /health never answers
-            self.hung_checks += 1
-            time.sleep(4)
-            return {"status": "unhealthy", "healthy": False}
-        try:
-            with urllib_request.urlopen(f"{runtime.runtime_url}/health", timeout=5.0) as resp:  # noqa: S310
-                return {"status": "ok", "healthy": resp.status == 200}
-        except (HTTPError, URLError, TimeoutError):
-            return {"status": "unhealthy", "healthy": False}
+def docker_backend():
+    """The real DockerInferenceBackend (its health check is what matters
+    here), without the docker probing its constructor does."""
+    backend = DockerInferenceBackend.__new__(DockerInferenceBackend)
+    backend.backend_name = "docker"
+    return backend
 
 
 @pytest.fixture
-def node(vllm):
+def other_vllm():
+    """A second model server on the same machine."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeVLLM)
+    server.daemon_threads = True
+    server.health, server.health_hits, server.seen, server.aborted = "ok", 0, [], threading.Event()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def node(vllm, other_vllm, monkeypatch):
+    monkeypatch.setattr(routes, "MODEL_HEALTH_CHECK_SECONDS", 2.5)  # a hang (4 s) outlasts one check
+    for memory in (routes._HEALTH_CHECKS, routes._LAST_CHECK, routes._BUSY_SINCE):
+        memory.clear()
     url = f"http://127.0.0.1:{vllm.server_address[1]}"
+    other = f"http://127.0.0.1:{other_vllm.server_address[1]}"
     runtimes = {
-        "dep-1": SimpleNamespace(status="ready", runtime_url=url, metadata={}),
-        "dep-gone": SimpleNamespace(status="ready", runtime_url="http://127.0.0.1:9", metadata={}),
-        "dep-starting": SimpleNamespace(status="starting", runtime_url=url, metadata={}),
-        "dep-hung": SimpleNamespace(deployment_id="dep-hung", status="ready", runtime_url=url,
-                                    metadata={"hung": True}),
+        "dep-1": SimpleNamespace(deployment_id="dep-1", status="ready", runtime_url=url, metadata={}, container_id="c1"),
+        "dep-gone": SimpleNamespace(deployment_id="dep-gone", status="ready", runtime_url="http://127.0.0.1:9",
+                                    metadata={}, container_id="c2"),
+        "dep-starting": SimpleNamespace(deployment_id="dep-starting", status="starting", runtime_url=url,
+                                        metadata={}, container_id=None),
+        "dep-2": SimpleNamespace(deployment_id="dep-2", status="ready", runtime_url=other, metadata={},
+                                 container_id="c3"),
     }
-    svc = SimpleNamespace(repository=SimpleNamespace(get_runtime=runtimes.get), inference_backend=FakeBackend())
+    monkeypatch.setattr(DockerInferenceBackend, "_container_gone", staticmethod(lambda cid: False))
+    svc = SimpleNamespace(repository=SimpleNamespace(get_runtime=runtimes.get), inference_backend=docker_backend())
     settings = SimpleNamespace(agent_auth_secret=SECRET, inference_auth_secret=None, compute_auth_secret=None)
     routes.set_service(svc, settings)
     app = fastapi.FastAPI()
@@ -278,34 +290,82 @@ def test_a_caller_who_hangs_up_stops_the_models_work(node, vllm):
 
 def test_health_follows_the_model_server(node, vllm):
     client = TestClient(node[0])
-    assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 200
-    vllm.health = "dead"
+    res = client.get("/inference/dep-1/healthz", headers=AUTH)
+    assert res.status_code == 200 and res.json()["status"] == "ok"
+    vllm.health = "dead"  # a dead engine answers its /health with a 5xx
     res = client.get("/inference/dep-1/healthz", headers=AUTH)
     assert res.status_code == 503 and "health check" in res.json()["detail"]
-    # An agent record alone ("ready") isn't enough when vLLM is gone.
+    # An agent record alone ("ready") isn't enough when nothing listens.
     assert client.get("/inference/dep-gone/healthz", headers=AUTH).status_code == 503
     assert client.get("/inference/dep-starting/healthz", headers=AUTH).status_code == 503
 
 
-def test_one_hung_model_server_doesnt_make_the_others_look_dead(node):
-    """The gateway probes before every request. A model server whose /health
-    hangs ties up one health check at a time, so the other models' probes
-    still answer (a full pool made them all 503, and FAILED after three)."""
-    app, svc = node
+def test_a_stalled_health_check_is_busy_not_down(node, vllm):
+    """Review H1: vLLM's /health took 1.7 s (its event loop busy) while three
+    requests arrived; all three probes said down and the shared model went
+    FAILED. Connected but slow is busy: up, answered in time for the
+    gateway's 2 s probe."""
+    app, _ = node
+    vllm.health = "stall"
 
     async def scenario():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://node") as client:
-            hung = [client.get("/inference/dep-hung/healthz", headers=AUTH) for _ in range(40)]
+            started = time.monotonic()
+            answers = await asyncio.gather(*[client.get("/inference/dep-1/healthz", headers=AUTH) for _ in range(3)])
+            return answers, time.monotonic() - started
+
+    answers, took = asyncio.run(scenario())
+    assert [r.status_code for r in answers] == [200, 200, 200]
+    assert all(r.json()["status"] == "busy" and r.headers["x-gc-model-busy"] == "1" for r in answers)
+    assert took < 2.0
+    assert vllm.health_hits == 1  # one check for all three
+
+
+def test_busy_with_a_dead_container_is_down(node, vllm, monkeypatch):
+    vllm.health = "hang"
+    monkeypatch.setattr(DockerInferenceBackend, "_container_gone", staticmethod(lambda cid: True))
+    # The first answer is busy (the check is still waiting); once the check
+    # runs out of time and finds the container gone, down.
+    with TestClient(node[0]) as client:  # one event loop, as under uvicorn
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 200
+        time.sleep(1.3)
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 503
+
+
+def test_busy_for_too_long_is_down(node, vllm, monkeypatch):
+    """A server that accepts connections but never answers is wedged, not busy."""
+    monkeypatch.setattr(routes, "MODEL_BUSY_LIMIT_SECONDS", 0.5)
+    vllm.health = "hang"
+    with TestClient(node[0]) as client:
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 200  # busy
+        time.sleep(0.2)
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 503  # busy for longer than the limit
+        vllm.health = "ok"
+        time.sleep(3)  # the hung check ends; the next one answers
+        assert client.get("/inference/dep-1/healthz", headers=AUTH).status_code == 200
+
+
+def test_one_hung_model_server_doesnt_make_the_others_look_dead(node, vllm, other_vllm):
+    """The gateway probes before every request. A model server whose /health
+    hangs ties up one health check at a time, so the other models' probes
+    still answer (a full pool made them all 503, and FAILED after three)."""
+    app, _ = node
+    vllm.health = "hang"
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://node") as client:
+            hung = [client.get("/inference/dep-1/healthz", headers=AUTH) for _ in range(40)]
             hung_task = asyncio.gather(*hung)
             await asyncio.sleep(0.2)
-            healthy = await asyncio.gather(*[client.get("/inference/dep-1/healthz", headers=AUTH) for _ in range(5)])
-            return [r.status_code for r in await hung_task], [r.status_code for r in healthy]
+            healthy = await asyncio.gather(*[client.get("/inference/dep-2/healthz", headers=AUTH) for _ in range(5)])
+            return [r.status_code for r in await hung_task], [r.json()["status"] for r in healthy]
 
     hung, healthy = asyncio.run(scenario())
-    assert set(hung) == {503}
-    assert healthy == [200] * 5
-    assert svc.inference_backend.hung_checks == 1  # 40 probes, one check
+    assert set(hung) == {200}  # busy
+    assert healthy == ["ok"] * 5
+    assert vllm.health_hits == 1  # 40 probes, one check
 
 
 def test_a_model_server_that_dies_mid_stream_breaks_the_stream(node):
@@ -315,14 +375,6 @@ def test_a_model_server_that_dies_mid_stream_breaks_the_stream(node):
         with TestClient(node[0]).stream("POST", "/inference/dep-1/v1/chat/completions", headers=AUTH,
                                        json={"model": "m", "messages": [], "mode": "dies"}) as res:
             "".join(res.iter_text())
-
-
-def test_a_slow_health_check_is_unhealthy_in_time_for_the_gateways_probe(node, vllm):
-    vllm.health = "slow"
-    started = time.monotonic()
-    res = TestClient(node[0]).get("/inference/dep-1/healthz", headers=AUTH)
-    assert res.status_code == 503
-    assert time.monotonic() - started < 2.0  # the gateway's probe gives up at 2 s
 
 
 @pytest.mark.parametrize("status, expected", [(400, 400), (422, 422), (500, 502), (None, 502)])

@@ -1024,8 +1024,34 @@ class DockerInferenceBackend(InferenceBackend):
             req = request.Request(target, method="GET")
             with request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
                 return {"status": "ok", "healthy": True, "backend": self.backend_name}
-        except (HTTPError, URLError, TimeoutError):
-            return {"status": "unhealthy", "healthy": False}
+        except HTTPError:
+            return {"status": "unhealthy", "healthy": False}  # it answered: an error (a dead engine is a 5xx)
+        except (URLError, TimeoutError) as exc:
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            if not isinstance(reason, TimeoutError):
+                return {"status": "unhealthy", "healthy": False}  # refused: nothing listening
+            # Connected but slow to answer: vLLM's event loop is busy (a huge
+            # prompt, images). Busy, not down, unless its container is gone.
+            if self._container_gone(runtime.container_id):
+                return {"status": "unhealthy", "healthy": False}
+            return {"status": "busy", "healthy": False, "busy": True}
+
+    @staticmethod
+    def _container_gone(container_id: str | None) -> bool:
+        """True only when docker says the container isn't running (or isn't
+        there); a docker that can't be asked doesn't make a model down."""
+        if not container_id:
+            return False
+        try:
+            result = subprocess.run(  # noqa: S603
+                ["docker", "inspect", "-f", "{{.State.Running}}", container_id],  # noqa: S607
+                capture_output=True, text=True, timeout=5.0, check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return False
+        if result.returncode == 0:
+            return result.stdout.strip().lower() == "false"
+        return "no such" in (result.stderr or "").lower()
 
     def invoke(
         self,

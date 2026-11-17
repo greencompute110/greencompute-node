@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import socket
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -193,8 +194,13 @@ async def inference_healthz(
     runtime = await asyncio.to_thread(_svc().repository.get_runtime, deployment_id)
     if runtime is None or runtime.status != "ready" or not runtime.runtime_url:
         raise HTTPException(status_code=503, detail="not ready")
-    if not await _model_server_healthy(runtime):
+    state = await _model_server_state(runtime)
+    if state == "down":
         raise HTTPException(status_code=503, detail="the model server isn't answering its health check")
+    if state == "busy":
+        # Connected, just slow to answer (its event loop is busy with a big
+        # prompt): up. Reporting it down let one stall fail a shared model.
+        return JSONResponse({"status": "busy", "deployment_id": deployment_id}, headers={"X-GC-Model-Busy": "1"})
     return {"status": "ok", "deployment_id": deployment_id}
 
 
@@ -205,35 +211,69 @@ async def inference_healthz(
 _HEALTH_CHECKS: dict[str, asyncio.Future] = {}
 
 
-def _check_health(backend: Any, runtime: Any) -> bool:
+#: Since when each deployment's model server has been answering its health
+#: check too slowly (busy); past MODEL_BUSY_LIMIT_SECONDS of that it is down.
+_BUSY_SINCE: dict[str, float] = {}
+#: Each deployment's last finished health check: (state, when). A probe that
+#: gives up waiting on a running check uses it when it is recent and "down".
+_LAST_CHECK: dict[str, tuple[str, float]] = {}
+
+
+def _check_health(backend: Any, runtime: Any) -> str:
+    """"ok", "busy" (connected, slow to answer) or "down" (refused, an
+    error status, a dead container)."""
     try:
         if "timeout" in inspect.signature(backend.health).parameters:
-            result = backend.health(runtime, timeout=MODEL_HEALTH_TIMEOUT_SECONDS)
+            result = backend.health(runtime, timeout=MODEL_HEALTH_CHECK_SECONDS)
         else:
             result = backend.health(runtime)
     except Exception:  # noqa: BLE001 - the backend raising: not healthy
-        return False
+        return "down"
     if not isinstance(result, dict):
-        return bool(result)
-    return bool(result.get("healthy", result.get("status") == "ok"))
+        return "ok" if result else "down"
+    if result.get("busy") or result.get("status") == "busy":
+        return "busy"
+    return "ok" if result.get("healthy", result.get("status") == "ok") else "down"
 
 
-async def _model_server_healthy(runtime: Any) -> bool:
+async def _model_server_state(runtime: Any) -> str:
+    """The model server's state for the healthz route, within
+    MODEL_HEALTH_TIMEOUT_SECONDS: a check still running then is "busy"
+    (slow, but connected), not down. Busy for longer than
+    MODEL_BUSY_LIMIT_SECONDS without a break is down (a wedged server)."""
     backend = getattr(_svc(), "inference_backend", None)
     if backend is None:
-        return True
+        return "ok"
     key = getattr(runtime, "deployment_id", None) or str(id(runtime))
     loop = asyncio.get_running_loop()
     check = _HEALTH_CHECKS.get(key)
     if check is None or check.done() or check.get_loop() is not loop:
         check = loop.run_in_executor(_HEALTH_POOL, _check_health, backend, runtime)
         _HEALTH_CHECKS[key] = check
-        check.add_done_callback(lambda done, key=key: _HEALTH_CHECKS.pop(key, None)
-                                if _HEALTH_CHECKS.get(key) is done else None)
+
+        def finished(done: asyncio.Future, key: str = key) -> None:
+            if _HEALTH_CHECKS.get(key) is done:
+                _HEALTH_CHECKS.pop(key, None)
+            if not done.cancelled() and done.exception() is None:
+                _LAST_CHECK[key] = (done.result(), time.monotonic())
+        check.add_done_callback(finished)
     try:
-        return await asyncio.wait_for(asyncio.shield(check), MODEL_HEALTH_TIMEOUT_SECONDS)
-    except Exception:  # noqa: BLE001 - too slow: not healthy
-        return False
+        state = await asyncio.wait_for(asyncio.shield(check), MODEL_HEALTH_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        state = "busy"  # still waiting on an answer: connected, slow
+        last = _LAST_CHECK.get(key)
+        if last is not None and last[0] == "down" and time.monotonic() - last[1] <= MODEL_HEALTH_CHECK_SECONDS:
+            state = "down"  # the check that just ended said so
+    except Exception:  # noqa: BLE001
+        state = "down"
+    now = time.monotonic()
+    if state != "busy":
+        _BUSY_SINCE.pop(key, None)
+        return state
+    since = _BUSY_SINCE.setdefault(key, now)
+    if MODEL_BUSY_LIMIT_SECONDS and now - since > MODEL_BUSY_LIMIT_SECONDS:
+        return "down"
+    return "busy"
 
 
 @router.post("/pods/{deployment_id}/exec")
@@ -504,9 +544,16 @@ INFERENCE_PROXY_TIMEOUT_SECONDS = float(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_
 #: together (a stream holds its thread while it runs); more wait for a free
 #: thread, never on the event loop. vLLM itself batches up to 256 per model.
 INFERENCE_PROXY_THREADS = int(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_THREADS", "256"))
-#: The model server's own health check, for /inference/{id}/healthz: under
-#: the gateway's 2 s probe timeout, so the answer arrives in time.
+#: The healthz route answers within this (under the gateway's 2 s probe
+#: timeout): a model server that hasn't answered its own health check by
+#: then is "busy" (up), not down.
 MODEL_HEALTH_TIMEOUT_SECONDS = 1.5
+#: How long one health check of a model server may wait for its answer;
+#: running out is "busy" too (connected, slow).
+MODEL_HEALTH_CHECK_SECONDS = 10.0
+#: Busy this long without a break (a model server that accepts connections
+#: but never answers) counts as down; 0 never does.
+MODEL_BUSY_LIMIT_SECONDS = float(os.getenv("GREENCOMPUTE_MODEL_BUSY_LIMIT_SECONDS", "300"))
 #: Reads of a response body, at most this many bytes at a time.
 _READ_CHUNK = 64 * 1024
 
