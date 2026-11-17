@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from greencompute_protocol import ChatCompletionRequest, ChatCompletionResponse, UnifiedRuntimeRecord
 from greencompute_node_agent.domain.model_backend import ModelBackendError, create_text_generation_backend
 from greencompute_node_agent.domain.gpu_docker import gpu_docker_flags
+from greencompute_node_agent.domain.subprocess_errors import describe_failure
 from greencompute_node_agent.domain.multinode_launch import (
     DISTRIBUTED_VLLM_ENTRY,
     WORKER_ROLE_KEY,
@@ -900,7 +901,7 @@ class DockerInferenceBackend(InferenceBackend):
             container_id = result.stdout.strip()
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             raise InferenceRuntimeError(
-                f"docker not available: {exc}",
+                describe_failure(exc, "docker run"),  # never str(exc): argv holds HF_TOKEN and -e values
                 failure_class="runtime_start_failure",
                 stage="start_inference_backend",
             ) from exc

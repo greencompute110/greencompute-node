@@ -17,6 +17,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from greencompute_node_agent.domain.subprocess_errors import describe_failure
+
 logger = logging.getLogger(__name__)
 
 
@@ -144,7 +146,7 @@ def create_loop_volume(
             pass
         image_path.unlink(missing_ok=True)
         raise DiskError(
-            f"loop volume setup failed: {exc}",
+            f"loop volume setup failed: {describe_failure(exc, 'a setup command')}",
             failure_class="disk_quota_setup",
         ) from exc
 
