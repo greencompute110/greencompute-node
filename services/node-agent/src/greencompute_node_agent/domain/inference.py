@@ -41,10 +41,27 @@ def utcnow() -> datetime:
 
 
 class InferenceRuntimeError(RuntimeError):
-    def __init__(self, message: str, *, failure_class: str, stage: str) -> None:
+    def __init__(self, message: str, *, failure_class: str, stage: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.failure_class = failure_class
         self.stage = stage
+        #: The model server's HTTP status when it answered with an error (a
+        #: 4xx is the request's fault, not the runtime's).
+        self.status_code = status_code
+
+
+def _model_server_error(exc: HTTPError, stage: str) -> InferenceRuntimeError:
+    """vLLM answered with an error: keep its status and its own message."""
+    try:
+        body = exc.read(64 * 1024).decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001 - the reason is a nicety, the status is what counts
+        body = ""
+    return InferenceRuntimeError(
+        f"the model server answered {exc.code}: {body or exc.reason}",
+        failure_class="inference_request_rejected" if 400 <= exc.code < 500 else "inference_execution_failure",
+        stage=stage,
+        status_code=exc.code,
+    )
 
 
 class ArtifactBundle(BaseModel):
@@ -1059,7 +1076,9 @@ class DockerInferenceBackend(InferenceBackend):
                 routed_hotkey=runtime.hotkey,
                 usage=usage,
             )
-        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except HTTPError as exc:
+            raise _model_server_error(exc, "invoke_inference") from exc
+        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise InferenceRuntimeError(
                 f"inference request failed: {exc}",
                 failure_class="inference_execution_failure",
@@ -1097,7 +1116,9 @@ class DockerInferenceBackend(InferenceBackend):
                     if not line:
                         break
                     yield line.decode()
-        except (HTTPError, URLError, TimeoutError) as exc:
+        except HTTPError as exc:
+            raise _model_server_error(exc, "stream_inference") from exc
+        except (URLError, TimeoutError) as exc:
             raise InferenceRuntimeError(
                 f"stream request failed: {exc}",
                 failure_class="inference_execution_failure",

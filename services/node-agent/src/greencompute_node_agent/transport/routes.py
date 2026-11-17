@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
+import os
+import socket
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Any
-from urllib import request as urllib_request
-from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Header, HTTPException, Request, WebSocket
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from greencompute_protocol import (
     WorkloadKind,
@@ -151,15 +154,25 @@ def get_runtime(
 
 
 @router.post("/agent/v1/deployments/{deployment_id}/chat/completions")
-async def chat_completions(
+def chat_completions(
     deployment_id: str,
     payload: dict,
     x_agent_auth: str | None = Header(default=None, alias="X-Agent-Auth"),
 ) -> dict:
     # Fail-closed: the gateway reaches inference via /inference/{id}/v1/chat/completions,
     # not this /agent/v1 alias, so closing it removes a second unauthenticated entrypoint.
+    # A plain `def`: the call to the model blocks for as long as it generates,
+    # so it runs on the threadpool, never on the event loop every route shares.
     validate_auth(x_agent_auth, _cfg(), sensitive=True)
-    result = _svc().invoke_inference(deployment_id, payload)
+    from greencompute_node_agent.domain.inference import InferenceRuntimeError
+
+    try:
+        result = _svc().invoke_inference(deployment_id, payload)
+    except ValueError as exc:  # the body isn't a chat request (pydantic)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except InferenceRuntimeError as exc:
+        status = getattr(exc, "status_code", None)
+        raise HTTPException(status_code=status if status and 400 <= status < 500 else 502, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=404, detail="inference deployment not found or not ready")
     return result.model_dump(mode="json") if hasattr(result, "model_dump") else result
@@ -429,44 +442,166 @@ async def _terminal_session(websocket: WebSocket, term: Any) -> None:
         await websocket.close(code=close_code)
 
 
+# --- Inference proxy ---
+#
+# Every call to a model server runs on a thread of its own pool. The proxy
+# used to call urlopen() on the event loop, so one long completion (a large
+# max_tokens, not streamed) froze this whole agent for up to 120 s: every
+# other request to the machine, other customers' models and the gateway's
+# health probes included, stalled or failed, and three failed probes marked
+# the models FAILED (2026-11-17).
+
+#: How long a model server may stay silent (not one byte) before a request
+#: is given up. Above the gateway's own limit (120 s), so the gateway decides
+#: when a caller's request times out; this only ends ones nobody waits for.
+INFERENCE_PROXY_TIMEOUT_SECONDS = float(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_TIMEOUT_SECONDS", "600"))
+#: Requests to model servers in flight at once; more wait for a free thread
+#: (never on the event loop).
+INFERENCE_PROXY_THREADS = int(os.getenv("GREENCOMPUTE_INFERENCE_PROXY_THREADS", "64"))
+#: Reads of a response body, at most this many bytes at a time.
+_READ_CHUNK = 64 * 1024
+
+_UPSTREAM_POOL = ThreadPoolExecutor(max_workers=INFERENCE_PROXY_THREADS, thread_name_prefix="inference-proxy")
+
+
+async def _on_proxy_thread(fn: Any, *args: Any) -> Any:
+    return await asyncio.get_running_loop().run_in_executor(_UPSTREAM_POOL, fn, *args)
+
+
+class _ModelRequest:
+    """One POST to a model server, made on a proxy thread and abortable from
+    the event loop: shutting the socket down wakes the thread blocked on it,
+    and tells vLLM the caller left, so it stops generating for nobody."""
+
+    def __init__(self, url: str, body: bytes, timeout: float) -> None:
+        parts = urlsplit(url)
+        self._https = parts.scheme == "https"
+        self._host = parts.hostname or "127.0.0.1"
+        self._port = parts.port
+        self._path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        self._body = body
+        self._timeout = timeout
+        self._sock: socket.socket | None = None
+        self._aborted = False
+
+    def open(self) -> http.client.HTTPResponse:
+        cls = http.client.HTTPSConnection if self._https else http.client.HTTPConnection
+        conn = cls(self._host, self._port, timeout=self._timeout)
+        conn.connect()
+        self._sock = conn.sock
+        if self._aborted:
+            conn.close()
+            raise ConnectionAbortedError("the caller went away")
+        conn.request("POST", self._path, body=self._body,
+                     headers={"content-type": "application/json", "connection": "close"})
+        return conn.getresponse()
+
+    def abort(self) -> None:
+        self._aborted = True
+        sock = self._sock
+        if sock is not None:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+
+async def _abort_when_caller_leaves(req: Request, upstream: _ModelRequest) -> None:
+    """While the model works on a request whose answer isn't streamed yet:
+    if the caller hangs up (the gateway timed out, or its client left), stop
+    the model's work on it."""
+    while True:
+        message = await req.receive()
+        if message.get("type") == "http.disconnect":
+            upstream.abort()
+            return
+
+
+def _read_all(resp: http.client.HTTPResponse) -> bytes:
+    try:
+        return resp.read()
+    finally:
+        resp.close()
+
+
+def _node_error(status: int, reason: str, message: str) -> JSONResponse:
+    """An error this agent answers for the model server (it couldn't be
+    reached, or went silent). `X-GC-Node-Error` tells the gateway it wasn't
+    the model server's own answer."""
+    return JSONResponse({"detail": message, "reason": reason}, status_code=status,
+                        headers={"X-GC-Node-Error": reason})
+
+
+async def _relay(resp: http.client.HTTPResponse, upstream: _ModelRequest):
+    """A streamed answer, passed on as it arrives. Each read waits on a proxy
+    thread; when the caller hangs up, Starlette cancels this, and the
+    `finally` stops the model's work on it."""
+    try:
+        while True:
+            try:
+                chunk = await _on_proxy_thread(resp.read1, _READ_CHUNK)
+            except (OSError, http.client.HTTPException, ValueError):
+                break  # the model server dropped the stream (or it was aborted)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        upstream.abort()
+        resp.close()
+
+
 @router.post("/inference/{deployment_id}/v1/chat/completions")
 async def inference_proxy(
     deployment_id: str,
     req: Request,
     x_agent_auth: str | None = Header(default=None, alias="X-Agent-Auth"),
-) -> StreamingResponse:
+) -> Response:
     """Proxy /v1/chat/completions to the runtime's vLLM container.
 
     Requires the same `X-Agent-Auth` header all other node-agent routes
     expect. Without this check, anyone reachable on port 8007 (especially
     over a public IP) could bypass the gateway's balance / rate-limit
     enforcement and invoke models directly via the deployment_id.
+
+    The model server's own answer comes back as it sent it: its 4xx (a bad
+    request: empty `messages`, too many tokens, tools it wasn't started for)
+    with its status and JSON body, so the gateway hands the caller the reason
+    instead of counting it against the model; its 5xx as a 502 with its
+    body. When it can't be reached, or goes silent, this agent says so itself
+    (502 / 504 with `X-GC-Node-Error`).
     """
     validate_auth(x_agent_auth, _cfg(), sensitive=False)
-    runtime = _svc().repository.get_runtime(deployment_id)
+    runtime = await asyncio.to_thread(_svc().repository.get_runtime, deployment_id)
     if runtime is None or runtime.status != "ready" or not runtime.runtime_url:
         raise HTTPException(status_code=404, detail="inference runtime not found or not ready")
     body = await req.body()
-    upstream_url = f"{runtime.runtime_url}/v1/chat/completions"
-    upstream_req = urllib_request.Request(upstream_url, data=body, method="POST")
-    upstream_req.add_header("content-type", "application/json")
+    upstream = _ModelRequest(f"{runtime.runtime_url}/v1/chat/completions", body, INFERENCE_PROXY_TIMEOUT_SECONDS)
+    watcher = asyncio.create_task(_abort_when_caller_leaves(req, upstream))
     try:
-        resp = urllib_request.urlopen(upstream_req, timeout=120.0)  # noqa: S310
-    except (HTTPError, URLError, TimeoutError) as exc:
-        raise HTTPException(status_code=502, detail=f"upstream error: {exc}") from exc
-
-    def _stream():
         try:
-            while True:
-                line = resp.readline()
-                if not line:
-                    break
-                yield line
-        finally:
-            resp.close()
-
-    content_type = resp.headers.get("content-type", "application/json")
-    return StreamingResponse(_stream(), media_type=content_type)
+            resp = await _on_proxy_thread(upstream.open)
+        except TimeoutError:
+            return _node_error(504, "model_timeout",
+                               f"the model server sent nothing for {INFERENCE_PROXY_TIMEOUT_SECONDS:.0f} s")
+        except (OSError, http.client.HTTPException) as exc:
+            return _node_error(502, "model_unreachable", f"couldn't reach the model server: {exc}")
+        content_type = resp.getheader("content-type") or "application/json"
+        streamed = resp.status < 400 and "text/event-stream" in content_type
+        if not streamed:
+            try:
+                payload = await _on_proxy_thread(_read_all, resp)
+            except TimeoutError:
+                return _node_error(504, "model_timeout",
+                                   f"the model server sent nothing for {INFERENCE_PROXY_TIMEOUT_SECONDS:.0f} s")
+            except (OSError, http.client.HTTPException) as exc:
+                return _node_error(502, "model_unreachable", f"the model server dropped the connection: {exc}")
+            if resp.status >= 400:
+                return Response(payload, status_code=resp.status if resp.status < 500 else 502,
+                                media_type=content_type, headers={"X-Upstream-Status": str(resp.status)})
+            return Response(payload, status_code=resp.status, media_type=content_type)
+    finally:
+        watcher.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await watcher
+    return StreamingResponse(_relay(resp, upstream), status_code=resp.status, media_type=content_type)
 
 
 @router.get("/agent/v1/deployments/{deployment_id}/ssh")
