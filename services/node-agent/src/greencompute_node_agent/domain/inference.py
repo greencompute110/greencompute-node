@@ -1377,8 +1377,22 @@ def _docker_host() -> str:
     are reachable on the **host** network, not on 127.0.0.1 inside the
     node-agent container.  We resolve this by reading the default gateway from
     /proc/net/route (the Docker bridge gateway) which points back to the host.
+
+    Not so when the agent's container shares the host's network
+    (``network_mode: host``): then its default gateway is the LAN's router,
+    an address this machine doesn't have, and ``docker run -p <router>:…``
+    fails with "cannot assign requested address" (no model could start on the
+    RTX 5090 box from 17 November to 4 December 2026). There the host's own
+    interfaces are visible (``docker0`` among them) and sibling containers'
+    ports are on loopback. ``GREENCOMPUTE_INFERENCE_BIND_HOST`` says it
+    outright for a setup this can't guess.
     """
+    override = os.getenv("GREENCOMPUTE_INFERENCE_BIND_HOST", "").strip()
+    if override:
+        return override
     if not Path("/.dockerenv").exists():
+        return "127.0.0.1"
+    if Path("/sys/class/net/docker0").exists():
         return "127.0.0.1"
     try:
         with open("/proc/net/route") as f:
