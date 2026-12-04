@@ -101,3 +101,53 @@ def test_a_reset_connection_while_the_model_starts_is_not_a_failure(monkeypatch)
                                    runtime_url="http://127.0.0.1:18649")
     backend._wait_for_health(runtime)
     assert calls == ["http://127.0.0.1:18649/health"] * 5
+
+
+def _start(monkeypatch, run):
+    from greencompute_node_agent.domain.inference import ArtifactBundle, DockerInferenceBackend
+    from greencompute_protocol import UnifiedRuntimeRecord, WorkloadKind
+
+    monkeypatch.setattr(inference.subprocess, "run", run)
+    monkeypatch.setattr(inference, "gpu_docker_flags", lambda devices: [])
+    monkeypatch.setattr(inference.time, "sleep", lambda s: None)
+    backend = DockerInferenceBackend(default_image="vllm", health_timeout_seconds=60.0)
+    runtime = UnifiedRuntimeRecord(deployment_id="d1", workload_id="w1", hotkey="h", node_id="n",
+                                   workload_kind=WorkloadKind.INFERENCE, model_identifier="m")
+    artifact = ArtifactBundle(build_id="b", image="vllm", artifact_uri="x", artifact_digest="x",
+                              staged_artifact_path="/tmp", payload={})
+    return backend, runtime, artifact
+
+
+def test_a_container_whose_start_failed_is_removed(monkeypatch):
+    """`docker run` that fails after making the container leaves it in
+    "Created"; it is removed, not left to pile up."""
+    ran = []
+
+    def run(cmd, *a, **k):
+        ran.append(cmd)
+        failed = cmd[:2] == ["docker", "run"]
+        return type("R", (), {"returncode": 1 if failed else 0, "stdout": "",
+                              "stderr": "failed to bind host port 172.16.103.1:18649/tcp" if failed else ""})()
+
+    backend, runtime, artifact = _start(monkeypatch, run)
+    with pytest.raises(inference.InferenceRuntimeError, match="docker run failed"):
+        backend.start_runtime(runtime, artifact)
+    name = next(cmd[cmd.index("--name") + 1] for cmd in ran if cmd[:2] == ["docker", "run"])
+    assert ["docker", "rm", "-f", name] in ran
+
+
+def test_a_container_is_stopped_when_the_wait_fails_in_a_way_nobody_expected(monkeypatch):
+    def run(cmd, *a, **k):
+        return type("R", (), {"returncode": 0, "stdout": "abc123\n", "stderr": ""})()
+
+    backend, runtime, artifact = _start(monkeypatch, run)
+    stopped = []
+    monkeypatch.setattr(backend, "stop_runtime", lambda rt: stopped.append(rt.container_id))
+
+    def boom(rt):
+        raise RuntimeError("something new")
+
+    monkeypatch.setattr(backend, "_wait_for_health", boom)
+    with pytest.raises(RuntimeError, match="something new"):
+        backend.start_runtime(runtime, artifact)
+    assert stopped == ["abc123"]

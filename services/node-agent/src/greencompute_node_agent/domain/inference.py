@@ -894,6 +894,10 @@ class DockerInferenceBackend(InferenceBackend):
                 timeout=600.0,
             )
             if result.returncode != 0:
+                # A `docker run` that fails after the container was made (its
+                # port couldn't be bound, say) leaves it behind in "Created":
+                # 572 of them piled up on one box in three days.
+                _remove_container(container_name)
                 raise InferenceRuntimeError(
                     f"docker run failed: {result.stderr}",
                     failure_class="runtime_start_failure",
@@ -957,8 +961,10 @@ class DockerInferenceBackend(InferenceBackend):
         _notify(on_started)
         try:
             self._wait_for_health(runtime)
-        except InferenceRuntimeError:
-            # Clean up the container on health check failure
+        except Exception:
+            # Clean up the container whatever went wrong in the wait: an error
+            # the wait didn't expect once left two loaded models running on
+            # GPUs with no deployment behind them.
             self.stop_runtime(runtime)
             raise
         return runtime
@@ -1374,6 +1380,14 @@ class StagedArtifactStore:
             "evicted_artifact_count": len(evicted_artifacts),
             "evicted_runtime_dir_count": len(evicted_runtime_dirs),
         }
+
+
+def _remove_container(name: str) -> None:
+    """Remove a container by name if it exists; never raises."""
+    try:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True, timeout=30.0)  # noqa: S603, S607
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("could not remove container %s", name)
 
 
 def _docker_host() -> str:
