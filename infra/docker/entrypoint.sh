@@ -174,8 +174,8 @@ persist_image_env() {
 # and newlines survive the trip through docker -e.
 #
 # With metadata.restart_policy (GC_RESTART_POLICY) "on-failure" it runs again
-# when it exits with an error, "always" whenever it exits (external API user,
-# request #7: a crashed miner stayed down until their own watchdog noticed).
+# when it exits with an error, "always" whenever it exits (so a crashed job
+# comes back without an external watchdog).
 # - A run has ended once the command and everything it started in its process
 #   group have exited, so a launcher that starts the job with `&` and returns
 #   is restarted only after the job itself ends, and never killed by us: two

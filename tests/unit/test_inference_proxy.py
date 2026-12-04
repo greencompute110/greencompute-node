@@ -1,10 +1,9 @@
 """The node's inference proxy (/inference/{id}/v1/chat/completions) and its
 health route, against a stand-in vLLM on a local port.
 
-On 2026-11-17 the proxy called urlopen() on the event loop: one long
-completion froze the whole agent (every other request, the gateway's health
-probes included), and any vLLM error, a plain 400 for a bad request too,
-came back as a 502 that the gateway counted against the model."""
+The proxy must not block the event loop (one long completion would freeze
+every other request, the gateway's health probes included), and a vLLM
+error such as a plain 400 must pass through rather than become a 502."""
 import asyncio
 import json
 import select
@@ -301,10 +300,9 @@ def test_health_follows_the_model_server(node, vllm):
 
 
 def test_a_stalled_health_check_is_busy_not_down(node, vllm):
-    """Review H1: vLLM's /health took 1.7 s (its event loop busy) while three
-    requests arrived; all three probes said down and the shared model went
-    FAILED. Connected but slow is busy: up, answered in time for the
-    gateway's 2 s probe."""
+    """vLLM's /health can be slow (its event loop busy) while requests are
+    running; read as down, a shared model would be marked FAILED. Connected
+    but slow is busy: up, answered in time for the gateway's 2 s probe."""
     app, _ = node
     vllm.health = "stall"
 
@@ -392,8 +390,8 @@ def test_the_agent_chat_alias_keeps_a_4xx_and_runs_off_the_event_loop(node, stat
 
 
 def test_one_model_cant_take_every_proxy_thread(node, monkeypatch):
-    """Review H3: with every proxy thread held by one model's long requests,
-    every other model on the machine waited. Each model now has its own cap;
+    """If every proxy thread were held by one model's long requests, every
+    other model on the machine would wait. Each model has its own cap;
     over it, 503 model_busy at once (the gateway tries another replica)."""
     app, _ = node
     monkeypatch.setattr(routes, "INFERENCE_PER_MODEL_IN_FLIGHT", 2)
@@ -431,9 +429,9 @@ def test_a_streams_place_is_given_back_when_it_ends(node):
 
 
 def test_one_busy_probe_after_a_quiet_gap_is_busy_not_down(node, vllm, monkeypatch):
-    """Review round 2, M1: a busy streak's start stayed until a probe that
-    wasn't busy, so one busy probe minutes after a burst read as busy for
-    minutes: down. A check that ends "ok" ends the streak, and so does a
+    """A busy streak's start must not stay until a probe that isn't busy, or
+    one busy probe minutes after a burst reads as busy for minutes: down. A
+    check that ends "ok" ends the streak, and so does a
     gap of more than 30 s since the last busy answer."""
     from types import SimpleNamespace
 

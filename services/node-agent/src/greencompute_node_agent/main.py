@@ -41,6 +41,12 @@ def _warn_unreachable_ssh_host() -> None:
 
 _warn_unreachable_ssh_host()
 
+if settings.node_id == "node-01":
+    logger.warning(
+        "GREENCOMPUTE_MINER_NODE_ID is the compose default node-01; machines "
+        "sharing a node_id overwrite each other's capacity"
+    )
+
 _worker_state: dict[str, object | None] = {
     "running": False,
     "last_iteration": None,

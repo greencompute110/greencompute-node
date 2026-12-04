@@ -1,10 +1,13 @@
 """Best-effort probe of ACTUAL GPU state via nvidia-smi.
 
-Used to detect GPUs in use by processes GreenCompute doesn't know about
-(co-tenants, or a crypto squatter like the golden-miner incidents) so the node
-never ADVERTISES or ALLOCATES a physically-busy card. Without this the
-allocator is "theft-blind" — it tracks only its own allocations and would
-over-commit a customer onto a GPU another process is already maxing.
+Used to detect GPUs in use by processes Green Compute did not start, so the
+node never ADVERTISES or ALLOCATES a physically busy card. A card counts as
+busy when nvidia-smi reports more than 512 MiB of memory.used on it; busy
+cards this agent has not allocated are left out of available_gpus and skipped
+by the allocator, on top of the agent's own allocations. So the node reports
+what it can hand over, not just what is configured. This does not measure the
+total GPU count, which is the operator's GREENCOMPUTE_GPU_COUNT. Best effort:
+without nvidia-smi nothing is left out.
 """
 from __future__ import annotations
 

@@ -491,9 +491,8 @@ class ProcessPodBackend(PodBackend):
 
         Only the executable counts, not the arguments: the set-up steps that
         run before sshd exists (`mkdir -p /run/sshd`, `sed … sshd_config`, the
-        installer's `adduser … sshd`) all mention sshd, and the substring match
-        this replaces reported pods ready that then refused SSH for minutes
-        (external API user, 2026-10)."""
+        installer's `adduser … sshd`) all mention sshd, so a substring match
+        would report a pod ready before SSH accepts connections."""
         try:
             result = subprocess.run(  # noqa: S603
                 ["docker", "top", container_id],  # noqa: S607
@@ -707,7 +706,8 @@ class ProcessPodBackend(PodBackend):
 
 
 class StubPodBackend(PodBackend):
-    """Stub backend for testing — simulates pod lifecycle without Docker."""
+    """Development only: records a pod without starting a container
+    (GREENCOMPUTE_POD_BACKEND=stub). Simulates the pod lifecycle without Docker."""
 
     def __init__(self, *, backend_name: str = "stub-pod-backend") -> None:
         self.backend_name = backend_name

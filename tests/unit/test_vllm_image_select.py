@@ -1,10 +1,8 @@
 """The arch/driver → vLLM image matrix (first node-agent tests).
 
-Regression for the 2026-06-10 review finding: pre-Ada GPUs (sm < 8.9) were
-handed the cu130 image whenever the driver was >= 580, which has no sm_8x
-kernels → cudaErrorNoKernelImageForDevice on every Ampere box (the A4000
-node only worked via its GREENCOMPUTE_VLLM_IMAGE host override). Compute
-capability now decides before the driver does.
+Pre-Ada GPUs (sm < 8.9) must get the cu12 image even when the driver is
+>= 580: cu130 has no sm_8x kernels → cudaErrorNoKernelImageForDevice.
+Compute capability decides before the driver does.
 """
 from greencompute_node_agent.domain.inference import (
     _VLLM_CU12_IMAGE,
@@ -14,7 +12,7 @@ from greencompute_node_agent.domain.inference import (
 
 
 def test_ampere_new_driver_gets_cu12():
-    # The A4000 box: sm_86 + driver 580 — the exact mis-pick from the review.
+    # Ampere: sm_86 + driver 580.
     assert _pick_vllm_image("8.6, 580.159.04") == _VLLM_CU12_IMAGE
 
 
@@ -23,19 +21,19 @@ def test_ampere_old_driver_gets_cu12():
 
 
 def test_ada_new_driver_gets_cu130():
-    # The .12 box: 8x 4090 + driver >= 580, proven working on cu130.
+    # Ada + driver >= 580: cu130.
     smi = "\n".join(["8.9, 580.65.06"] * 8)
     assert _pick_vllm_image(smi) == _VLLM_CU130_IMAGE
 
 
 def test_ada_old_driver_gets_cu12():
-    # The .24 box: 8x 4090 + driver < 580 — error 804 territory on cu130.
+    # Ada + driver < 580: error 804 on cu130.
     smi = "\n".join(["8.9, 570.86.15"] * 8)
     assert _pick_vllm_image(smi) == _VLLM_CU12_IMAGE
 
 
 def test_blackwell_gets_cu130():
-    # The 5090 box: cu12 has no sm_120 kernels, cu130 is mandatory.
+    # Blackwell: cu12 has no sm_120 kernels, cu130 is mandatory.
     smi = "\n".join(["12.0, 580.65.06"] * 8)
     assert _pick_vllm_image(smi) == _VLLM_CU130_IMAGE
 

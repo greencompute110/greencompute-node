@@ -1,4 +1,4 @@
-"""The website's terminal (request #34): a root shell in a running pod under a
+"""The website's terminal: a root shell in a running pod under a
 real pseudo-terminal, behind the node secret, that leaves nothing running on
 the machine when it closes.
 

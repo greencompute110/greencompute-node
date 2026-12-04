@@ -70,8 +70,7 @@ def pod_start_env(
 
     Every pod also gets GC_DEPLOYMENT_ID and GC_DEPLOYMENT_NAME: the name the
     renter gave it, else the first 8 characters of its id, so a job can use
-    it as e.g. a mining pool's worker name (an external API user's cards
-    showed up at the pool only as id prefixes, Oct 2026)."""
+    it as a label in its own logs or job names (a short, stable id per pod)."""
     meta = workload_metadata or {}
     env = {str(k): str(v) for k, v in (meta.get("env") or {}).items()} if isinstance(meta.get("env"), dict) else {}
     if deployment_id:

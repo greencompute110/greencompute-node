@@ -69,14 +69,14 @@ class Settings(BaseModel):
     attestation_enabled: bool = False
 
     # Backends
-    pod_backend: str = "process"  # process | stub | k8s
+    pod_backend: str = "process"  # process | stub (development only)
     vm_backend: str = "stub"  # stub | firecracker
     inference_backend: str = "docker"  # docker | process | fallback
     allow_runtime_fallback: bool = False
 
     # Workload kinds this node supports
     supported_workload_kinds: list[str] = Field(
-        default_factory=lambda: ["inference", "pod", "vm"]
+        default_factory=lambda: ["inference", "pod"]
     )
 
     # Free-form node labels advertised to the validator, as
@@ -110,9 +110,9 @@ class Settings(BaseModel):
     # "loop_mount" | "loop_mount_sudo" | "storage_opt" | "none".
     disk_enforcement_mode: str | None = None
 
-    # Auth mode: "hotkey" (ed25519, production) or "hmac" (shared secret, dev)
+    # Auth mode: "hotkey" (sr25519 hotkey signature, production) or "hmac" (shared secret, dev)
     auth_mode: str = "hmac"
-    # Bittensor wallet names for ed25519 signing (reads from ~/.bittensor/wallets/)
+    # Bittensor wallet names for sr25519 hotkey signing (reads from ~/.bittensor/wallets/)
     coldkey_name: str | None = None
     hotkey_name: str = "default"
 
@@ -157,9 +157,9 @@ def load_settings() -> Settings:
         attestation_enabled=_env_bool("GREENCOMPUTE_ATTESTATION_ENABLED", False),
         pod_backend=os.getenv("GREENCOMPUTE_POD_BACKEND", "process"),
         vm_backend=os.getenv("GREENCOMPUTE_VM_BACKEND", "stub"),
-        inference_backend=os.getenv("GREENCOMPUTE_INFERENCE_BACKEND", "process"),
+        inference_backend=os.getenv("GREENCOMPUTE_INFERENCE_BACKEND", "docker"),
         allow_runtime_fallback=_env_bool("GREENCOMPUTE_ALLOW_RUNTIME_FALLBACK", False),
-        supported_workload_kinds=os.getenv("GREENCOMPUTE_SUPPORTED_WORKLOAD_KINDS", "inference,pod,vm").split(","),
+        supported_workload_kinds=os.getenv("GREENCOMPUTE_SUPPORTED_WORKLOAD_KINDS", "inference,pod").split(","),
         ssh_host=os.getenv("GREENCOMPUTE_SSH_HOST", "127.0.0.1"),
         ssh_port_range_start=int(os.getenv("GREENCOMPUTE_SSH_PORT_RANGE_START", "30000")),
         ssh_port_range_end=int(os.getenv("GREENCOMPUTE_SSH_PORT_RANGE_END", "31000")),

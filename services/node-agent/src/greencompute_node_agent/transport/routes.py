@@ -536,12 +536,9 @@ async def _terminal_session(websocket: WebSocket, term: Any) -> None:
 
 # --- Inference proxy ---
 #
-# Every call to a model server runs on a thread of its own pool. The proxy
-# used to call urlopen() on the event loop, so one long completion (a large
-# max_tokens, not streamed) froze this whole agent for up to 120 s: every
-# other request to the machine, other customers' models and the gateway's
-# health probes included, stalled or failed, and three failed probes marked
-# the models FAILED (2026-11-17).
+# Every call to a model server runs on a thread of its own pool, never on
+# the event loop, so one long completion can't stall the agent's other
+# requests (other models and the gateway's health probes included).
 
 #: How long a model server may stay silent (not one byte) before a request
 #: is given up. Above the gateway's own limit (120 s), so the gateway decides

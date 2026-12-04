@@ -1,6 +1,6 @@
 """Tensor-parallel size must reach vLLM.
 
-Regression for the 2026-07-13 finding: the allocator reserved N GPUs for an
+Regression test: the allocator reserved N GPUs for an
 inference runtime, but `tensor_parallel_size` was never put in the payload, so
 `inference.py` read None and vLLM launched at its TP=1 default — the model
 loaded onto ONE card while the other N-1 sat idle and reserved, and anything
@@ -43,9 +43,9 @@ from greencompute_node_agent.config import parse_node_labels  # noqa: E402
 
 
 def test_parses_cluster_labels():
-    got = parse_node_labels("cluster_ip=172.16.10.12,interconnect_domain=rack-1,interconnect_gbps=10")
+    got = parse_node_labels("cluster_ip=192.0.2.12,interconnect_domain=rack-1,interconnect_gbps=10")
     assert got == {
-        "cluster_ip": "172.16.10.12",
+        "cluster_ip": "192.0.2.12",
         "interconnect_domain": "rack-1",
         "interconnect_gbps": "10",
     }

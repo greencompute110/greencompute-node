@@ -1,7 +1,7 @@
 """A model deployed with no context limit is served at the longest context
-that fits, instead of its native maximum: Llama 3.1 8B on a 24 GB card failed
-to start (2026-10-16) because 128k tokens needed 16 GB of KV cache and only
-~5 GB was left. A model that still fails says why on the first line."""
+that fits, instead of its native maximum: Llama 3.1 8B on a 24 GB card cannot
+start at 128k tokens, because that needs 16 GB of KV cache and only ~5 GB is
+left. A model that still fails says why on the first line."""
 import pytest
 
 from greencompute_node_agent.domain import inference

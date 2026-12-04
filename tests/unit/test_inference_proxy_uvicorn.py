@@ -1,7 +1,6 @@
-"""The node's inference proxy under a real uvicorn and real sockets (the
-review's probe, made a test): a caller hanging up reaches vLLM, for a
-stream and for an answer not yet streamed, and one model's slow requests
-leave the others served."""
+"""The node's inference proxy under a real uvicorn and real sockets: a caller
+hanging up reaches vLLM, for a stream and for an answer not yet streamed, and
+one model's slow requests leave the others served."""
 import json
 import select
 import socket

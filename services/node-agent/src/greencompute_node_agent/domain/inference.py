@@ -521,12 +521,12 @@ def _auto_select_vllm_image() -> str:
         image has no Blackwell kernels). Driver MUST be >= 580.
       - pre-Ada, sm < 8.9 (Ampere A4000/A100, Turing, …) → cu12 image
         REGARDLESS of driver: the cu130 image has no sm_8x kernels →
-        cudaErrorNoKernelImageForDevice at startup (proven on the A4000 box,
-        sm_86 + driver 580; v0.8.5 is its verified-working image). A new
+        cudaErrorNoKernelImageForDevice at startup (sm_86 + driver 580; v0.8.5
+        runs there). A new
         driver runs an old CUDA image fine — error 804 is only the
         old-driver/new-CUDA direction.
       - sm_89 (RTX 4090 / Ada) → driver-aware:
-          driver >= 580 → cu130 image (has sm_89 kernels; proven on .12)
+          driver >= 580 → cu130 image (has sm_89 kernels)
           driver  < 580 → cu12 image (avoids the 'forward compatibility on
             non supported HW' error 804)
 
@@ -596,9 +596,7 @@ def resolve_tensor_parallel_size(gpu_count: int, explicit: object = None) -> int
     This MUST match the number of GPUs handed to the container. vLLM defaults to
     TP=1, so if we allocate 8 GPUs but never pass the flag, vLLM loads the whole
     model onto ONE card and OOMs on anything that actually needed the other
-    seven — the other GPUs sit idle and reserved. That was the behaviour until
-    2026-07-13: the allocator reserved N devices but the flag never reached the
-    launcher, so every multi-GPU catalog model silently ran single-GPU.
+    seven — the other GPUs sit idle and reserved.
 
     An explicit override (from workload metadata) wins when it's a sane positive
     int; otherwise we derive it from the allocated device count.
@@ -682,8 +680,7 @@ class DockerInferenceBackend(InferenceBackend):
         # Multimodal/vision models (e.g. Qwen2-VL) cold-start much slower than
         # text-only ones — image pull + weight download + a longer torch.compile
         # and a multi-modal warmup pass routinely pushed total startup just past
-        # the old 600s ceiling, so every vision placement timed out in
-        # _wait_for_health (531 health_check_failures observed, 0 ready replicas).
+        # the old 600s ceiling, so vision placements timed out in _wait_for_health.
         # Default to 1200s and allow per-box override for very cold caches.
         health_timeout_seconds: float = float(
             os.getenv("GREENCOMPUTE_VLLM_HEALTH_TIMEOUT_SECONDS", "1200.0")
@@ -895,8 +892,8 @@ class DockerInferenceBackend(InferenceBackend):
             )
             if result.returncode != 0:
                 # A `docker run` that fails after the container was made (its
-                # port couldn't be bound, say) leaves it behind in "Created":
-                # 572 of them piled up on one box in three days.
+                # port couldn't be bound, say) leaves it behind in "Created";
+                # remove it so failed attempts don't pile up.
                 _remove_container(container_name)
                 raise InferenceRuntimeError(
                     f"docker run failed: {result.stderr}",
@@ -974,11 +971,10 @@ class DockerInferenceBackend(InferenceBackend):
         """One tiny completion before the model is reported ready.
 
         vLLM answers /health as soon as it listens, but the first request to
-        a freshly loaded model is slow: 38 seconds on both catalog models on
-        4 December 2026, against 0.3 seconds for the second. Reported ready
-        before that, a model failed the validator's first probe of it (a 30
-        second timeout) every time it started, and made its first customer
-        wait. So the slow first request is ours.
+        a freshly loaded model can be slow (tens of seconds, against well under
+        a second for the next). Reported ready before that, a model could fail
+        the validator's first probe of it (a 30 second timeout) and make its
+        first caller wait. So the slow first request is ours.
 
         Best effort: whatever goes wrong here (a model with no chat
         template, a timeout), the model is healthy and is reported ready as
@@ -1438,8 +1434,7 @@ def _docker_host() -> str:
     Not so when the agent's container shares the host's network
     (``network_mode: host``): then its default gateway is the LAN's router,
     an address this machine doesn't have, and ``docker run -p <router>:…``
-    fails with "cannot assign requested address" (no model could start on the
-    RTX 5090 box from 17 November to 4 December 2026). There the host's own
+    fails with "cannot assign requested address". There the host's own
     interfaces are visible (``docker0`` among them) and sibling containers'
     ports are on loopback. ``GREENCOMPUTE_INFERENCE_BIND_HOST`` says it
     outright for a setup this can't guess.

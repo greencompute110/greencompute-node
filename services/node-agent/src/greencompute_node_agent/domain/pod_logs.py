@@ -1,5 +1,5 @@
-"""A pod's recent output, for GET /pods/{id}/logs (external API user,
-request #17: "the only way to check a card is to SSH in").
+"""A pod's recent output, for GET /pods/{id}/logs (so a renter can check a
+pod without SSH).
 
 Two sources: the workload's start command writes to
 /workspace/greencompute-command.log (see the entrypoint), and the container's

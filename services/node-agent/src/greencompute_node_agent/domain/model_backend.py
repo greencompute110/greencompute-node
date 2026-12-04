@@ -1,4 +1,10 @@
-"""Model backends — HuggingFace, diffusion, CPU fallback, bigram fallback."""
+"""Model backends — HuggingFace, diffusion, CPU fallback, bigram fallback.
+
+The bigram fallback (ManifestFallbackBackend) is for development without a GPU:
+its words come only from the manifest's seed_corpus, so it cannot echo a
+validator probe's random nonce. Production nodes serve models with the docker
+backend (vLLM), which never uses it.
+"""
 
 from __future__ import annotations
 
@@ -32,6 +38,13 @@ class TextGenerationModelBackend:
 
 
 class ManifestFallbackBackend(TextGenerationModelBackend):
+    """Development-only text generator for running the agent without a GPU.
+    Used only with GREENCOMPUTE_INFERENCE_BACKEND=fallback, with process and
+    GREENCOMPUTE_ALLOW_RUNTIME_FALLBACK=true, or for a manifest whose
+    runtime_kind is local-cpu-textgen (LocalCPUTextGenerationBackend below);
+    never with docker. Its words come only from the manifest's seed_corpus, so
+    it does not echo a probe's random nonce."""
+
     def __init__(self, manifest: dict[str, Any], *, image: str, backend_name: str, fallback_reason: str) -> None:
         self.manifest = manifest
         self.backend_name = backend_name

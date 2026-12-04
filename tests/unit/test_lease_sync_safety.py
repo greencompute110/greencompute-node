@@ -1,7 +1,6 @@
-"""A control-plane error is never "no leases" (2026-10-29/30): sync_leases
-used to return [] on any HTTP error, and the orphan clean-up then removed
-every pod and model on the box. A customer's running pod went that way when
-.88 failed, and both catalog models during a deploy."""
+"""A control-plane error is never "no leases": sync_leases returns None
+(not []) on any HTTP error, so the orphan clean-up never removes pods or
+models because the control plane could not answer."""
 from types import SimpleNamespace
 
 import pytest
@@ -39,7 +38,7 @@ def test_a_real_empty_list_is_still_an_answer():
     assert svc.sync_leases("hk") == []
 
 
-# --- the rest of the review (2026-10-30): no verdict without an answer ---------
+# --- no verdict without an answer from the control plane ---------
 
 from urllib.error import URLError  # noqa: E402
 

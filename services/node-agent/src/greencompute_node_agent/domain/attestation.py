@@ -1,4 +1,9 @@
-"""Targon-style TEE attestation and security tier detection."""
+"""Not wired in: nothing in the agent calls this, it produces no real evidence,
+and it plays no part in the capacity audit or weights. The node does not attest
+hardware; GREENCOMPUTE_SECURITY_TIER is the operator's own setting.
+
+Targon-style TEE attestation and security tier detection (sketch).
+"""
 
 from __future__ import annotations
 

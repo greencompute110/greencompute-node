@@ -42,7 +42,7 @@ from greencompute_node_agent.domain.gpu_allocator import GpuAllocationError, Gpu
 from greencompute_node_agent.domain.disk import detect_disk_mode
 from greencompute_node_agent.domain.pod import PodError, ProcessPodBackend, StubPodBackend
 from greencompute_node_agent.domain.ssh import SSHError, build_ssh_access, choose_free_port, is_port_free, pod_ssh_keys, pod_start_env
-from greencompute_node_agent.domain.vm import FirecrackerVMBackend, StubVMBackend, VMError
+from greencompute_node_agent.domain.vm import FirecrackerVMBackend, StubVMBackend
 from greencompute_node_agent.domain.volume import LocalVolumeManager, VolumeError
 from greencompute_node_agent.infrastructure.repository import NodeAgentRepository
 
@@ -131,8 +131,11 @@ class NodeAgentService:
         # Pod backend
         if settings.pod_backend == "process":
             self.pod_backend: ProcessPodBackend | StubPodBackend = ProcessPodBackend(disk_mode=self.disk_mode)
-        else:
+        elif settings.pod_backend == "stub":
+            logger.warning("GREENCOMPUTE_POD_BACKEND=stub: pods are recorded, not started (development only)")
             self.pod_backend = StubPodBackend()
+        else:
+            raise ValueError(f"unknown GREENCOMPUTE_POD_BACKEND {settings.pod_backend!r} (process | stub)")
         self.volume_manager = LocalVolumeManager(settings.volume_base_dir, disk_mode=self.disk_mode)
 
         # Inference backend
@@ -140,7 +143,9 @@ class NodeAgentService:
         if settings.inference_backend == "docker":
             self.inference_backend: DockerInferenceBackend | ProcessInferenceBackend | LocalArtifactInferenceBackend = DockerInferenceBackend()
         elif settings.inference_backend == "process":
-            self.inference_backend = ProcessInferenceBackend(fallback_backend=fallback)
+            self.inference_backend = ProcessInferenceBackend(
+                fallback_backend=fallback if settings.allow_runtime_fallback else None,
+            )
         else:
             self.inference_backend = fallback
         self.artifact_store = StagedArtifactStore(settings.artifact_cache_dir)
@@ -210,7 +215,7 @@ class NodeAgentService:
 
     def _foreign_busy_devices(self) -> set[int]:
         """GPU device indices physically in use by a NON-GreenCompute process
-        (co-tenant / squatter): busy per nvidia-smi but NOT in our own
+        (another process on the machine): busy per nvidia-smi but NOT in our own
         allocation set. Best-effort — an empty set (probe unavailable) preserves
         the legacy behavior. We must neither advertise nor allocate these."""
         try:
@@ -221,7 +226,17 @@ class NodeAgentService:
             return set()
 
     def build_capacity_update(self) -> CapacityUpdate:
-        """Build a CapacityUpdate reflecting current GPU availability."""
+        """What this machine reports. gpu_model, gpu_count and vram_gb_per_gpu
+        are the operator's settings (GREENCOMPUTE_GPU_MODEL / GPU_COUNT /
+        VRAM_GB_PER_GPU), not read from the hardware. nvidia-smi is used only
+        to leave out GPUs busy with processes this agent did not start (see
+        gpu_probe), so available_gpus never counts a card that cannot be handed
+        over. The update is signed by the miner hotkey when
+        GREENCOMPUTE_AUTH_MODE=hotkey. The control plane stores it as the
+        machine's inventory, and the validator reads gpu_count from it as
+        on-demand evidence (greencompute-api capacity_evidence.listed_machines).
+        What checks it: the validator's nonce canary probes on models the
+        machine serves."""
         s = self.settings
         # Derive available GPUs from the allocator's whole-device truth, NOT from
         # the overloaded gpu_fraction field (which the node-agent populates with a
@@ -234,10 +249,11 @@ class NodeAgentService:
             if rt.status in ("accepted", "preparing", "starting", "ready"):
                 devices = rt.metadata.get("gpu_devices") or []
                 reserved_gpus += len(devices) or int(rt.metadata.get("gpu_count", 1) or 1)
-        # Exclude GPUs a NON-GreenCompute process is physically using (co-tenant
-        # / crypto squatter). Without this the node is "theft-blind" and would
-        # advertise stolen cards as free → the scheduler over-commits a customer
-        # onto them (the Babelbit/.24 golden-miner incident).
+        # Exclude GPUs a process outside Green Compute is using (nvidia-smi shows
+        # VRAM in use on a card the allocator has not assigned). Those cards
+        # are subtracted from the advertised count so the scheduler does not
+        # place work on them. Best-effort: if nvidia-smi can't be read,
+        # nothing is subtracted.
         foreign = self._foreign_busy_devices()
         if foreign:
             logger.warning(
@@ -281,11 +297,9 @@ class NodeAgentService:
 
     def sync_leases(self, hotkey: str) -> list[LeaseAssignment] | None:
         """This node's leases, or None when the control plane didn't give a
-        list. None is never "no leases": an error used to come back as [],
-        and the orphan clean-up then removed every pod and model on the box
-        as if its lease had ended (a control-plane 500 while .88 went down on
-        2026-10-29 removed a customer's running pod; another during a deploy
-        on 2026-10-30 removed both catalog models)."""
+        list. None is never "no leases": if an error came back as [], the
+        orphan clean-up would remove every pod and model on the machine as
+        if its lease had ended. Without a list, nothing is judged an orphan."""
         try:
             return self.control_plane.list_leases(hotkey)
         except Exception as exc:  # noqa: BLE001 - HTTP, transport or a malformed answer: no list
@@ -360,7 +374,7 @@ class NodeAgentService:
         for lease in leases:
             existing = self.repository.get_runtime(lease.deployment_id)
 
-            # --- Pod-safe SUSPEND/RESUME (ORCH-H3) ---
+            # --- Pod-safe SUSPEND/RESUME ---
             # SAFETY (load-bearing): we only EVER suspend a runtime when the
             # control-plane has EXPLICITLY marked this lease status='suspended'.
             # Any other status, a missing/unknown status, or (handled in
@@ -392,7 +406,7 @@ class NodeAgentService:
                 if existing.status in ("accepted", "starting"):
                     # Tear down locally FIRST (release GPUs + stop any launched
                     # container) before remove+re-dispatch — otherwise the old
-                    # allocation/container leaks (the inf-8f1f5461 orphan). Use
+                    # allocation/container leaks. Use
                     # report=False: the lease is still active and we're about to
                     # re-create the runtime, so a TERMINATED report would race the
                     # fresh record. A READY runtime never reaches this branch (it
@@ -440,7 +454,7 @@ class NodeAgentService:
             if runtime.status == "terminated":
                 continue
             if runtime.status == "suspended":
-                # Pod-safe SUSPEND (ORCH-H3): a suspended runtime is an
+                # Pod-safe SUSPEND: a suspended runtime is an
                 # INTENTIONALLY stopped-but-preserved container. Lease ABSENCE
                 # alone must NEVER destroy it: it goes only once the control
                 # plane says the deployment ended (the credit-exhaustion
@@ -888,9 +902,8 @@ class NodeAgentService:
         Ready means the customer can connect: billing starts at ready, and a
         pod that refuses SSH isn't what they're paying for. On a cold image the
         entrypoint first apt-installs openssh-server, which can take minutes;
-        reporting ready after a 90 s timeout anyway (as this did) handed out
-        pods that refused SSH for up to ten minutes (external API user,
-        2026-10). Now the pod stays `starting` until sshd is seen, and if it
+        reporting ready after a fixed timeout would hand out pods that still
+        refuse SSH. The pod stays `starting` until sshd is seen, and if it
         can't come up at all it fails, unbilled, with the reason."""
         if not hasattr(self.pod_backend, "ssh_status"):
             self._report_pod_ready(runtime)
@@ -984,36 +997,10 @@ class NodeAgentService:
         )
 
     def _start_vm_runtime(self, runtime: UnifiedRuntimeRecord, workload: WorkloadSpec) -> None:
-        """Start a VM workload (Firecracker/stub)."""
-        gpu_count = workload.requirements.gpu_count if workload.requirements else 1
-        logger.info("starting VM runtime for %s (gpus: %d)", runtime.deployment_id, gpu_count)
-
-        try:
-            gpu_devices = self.gpu_allocator.allocate(runtime.deployment_id, gpu_count, avoid=self._foreign_busy_devices())
-        except GpuAllocationError as exc:
-            logger.error("GPU allocation failed for %s: %s", runtime.deployment_id, exc)
-            self._fail_runtime(runtime, f"GPU allocation failed: {exc}")
-            return
-
-        runtime = runtime.model_copy(update={
-            "status": "starting",
-            "current_stage": "start_vm",
-            "metadata": {**runtime.metadata, "gpu_devices": gpu_devices, "gpu_count": gpu_count},
-        })
-        self.repository.upsert_runtime(runtime)
-
-        try:
-            runtime = self.vm_backend.start_vm(runtime, workload)
-        except VMError as exc:
-            logger.exception("VM start failed for %s", runtime.deployment_id)
-            self._fail_runtime(runtime, str(exc))
-            return
-
-        runtime = runtime.model_copy(update={
-            "endpoint": f"{self.settings.miner_api_base_url}/vms/{runtime.deployment_id}",
-        })
-        self.repository.upsert_runtime(runtime)
-        self._report_deployment_ready(runtime)
+        """VM workloads are not supported yet: the VM backends are placeholders
+        that do not boot a VM, so a VM lease is failed here rather than
+        reported ready."""
+        self._fail_runtime(runtime, "VM workloads are not supported on this node yet")
 
     # --- Access helpers ---
 
@@ -1205,7 +1192,7 @@ class NodeAgentService:
             self._mark_pending(runtime, None)  # nothing about it is to be sent any more
 
     def _suspend_runtime(self, runtime: UnifiedRuntimeRecord) -> None:
-        """Pod-safe SUSPEND (ORCH-H3). Stop the runtime in place and free GPUs,
+        """Pod-safe SUSPEND. Stop the runtime in place and free GPUs,
         WITHOUT tearing it down. This is NOT a terminate:
           - POD: `docker stop` the container (pause_pod) — filesystem, volumes,
             SSH keys and port mappings are all preserved on disk so a later
@@ -1273,7 +1260,7 @@ class NodeAgentService:
         ))
 
     def _resume_runtime(self, runtime: UnifiedRuntimeRecord) -> None:
-        """Pod-safe RESUME (ORCH-H3). Bring a suspended runtime back online:
+        """Pod-safe RESUME. Bring a suspended runtime back online:
           - re-acquire the GPU allocation (fails the resume if no capacity);
           - POD: `docker start` the SAME container (resume_pod) — original data,
             SSH keys and packages survive; report STARTING then READY;

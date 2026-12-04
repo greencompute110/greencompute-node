@@ -1,9 +1,8 @@
 """A model is reported ready only after its slow first request.
 
-4 December 2026: vLLM answered /health as soon as it listened, and the first
-request to each freshly loaded catalog model then took 38 seconds (0.3 for
-the second). The validator's first probe of every new replica timed out at
-30 seconds, and a customer's first request waited as long.
+vLLM answers /health as soon as it listens, but the first request to a
+freshly loaded model can take tens of seconds; without a warm-up the
+validator's first probe (30 s timeout) could fail.
 """
 import json
 import threading

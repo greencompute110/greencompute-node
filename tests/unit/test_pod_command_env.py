@@ -75,11 +75,11 @@ def test_no_command_does_nothing(tmp_path):
     assert not (tmp_path / "w").exists()
 
 
-# --- the deployment's name reaches the pod (#27) ------------------------------
+# --- the deployment's name reaches the pod ------------------------------
 
 def test_every_pod_gets_its_id_and_name():
-    env = pod_start_env({"env": {"POOL": "x"}}, "0123456789ab-cdef", "rig-07")
-    assert env == {"POOL": "x", "GC_DEPLOYMENT_ID": "0123456789ab-cdef", "GC_DEPLOYMENT_NAME": "rig-07"}
+    env = pod_start_env({"env": {"MODE": "x"}}, "0123456789ab-cdef", "job-07")
+    assert env == {"MODE": "x", "GC_DEPLOYMENT_ID": "0123456789ab-cdef", "GC_DEPLOYMENT_NAME": "job-07"}
 
 
 def test_without_a_name_the_short_id_is_used():
@@ -93,26 +93,26 @@ def test_the_lease_name_is_kept_on_the_runtime_for_the_pod(monkeypatch):
     from greencompute_protocol import LeaseAssignment, WorkloadKind, WorkloadSpec
 
     svc = object.__new__(NodeAgentService)
-    workload = WorkloadSpec(name="miner", image="img", kind="pod")
+    workload = WorkloadSpec(name="job", image="img", kind="pod")
     svc.control_plane = SimpleNamespace(get_workload=lambda wid: workload)
     svc.repository = SimpleNamespace(upsert_runtime=lambda rt: rt)
     started = {}
     monkeypatch.setattr(NodeAgentService, "_start_pod_runtime",
                         lambda self, runtime, wl: started.setdefault("runtime", runtime))
     lease = LeaseAssignment(deployment_id="d1", workload_id=workload.workload_id, hotkey="h", node_id="n",
-                            deployment_name="rig-07")
+                            deployment_name="job-07")
     svc._reconcile_workload(lease)
-    assert started["runtime"].metadata["deployment_name"] == "rig-07"
+    assert started["runtime"].metadata["deployment_name"] == "job-07"
     assert started["runtime"].workload_kind == WorkloadKind.POD
 
 
 def test_a_workload_set_name_is_kept_unless_the_rental_has_its_own():
     meta = {"env": {"GC_DEPLOYMENT_NAME": "from-workload"}}
     assert pod_start_env(meta, "0123456789ab")["GC_DEPLOYMENT_NAME"] == "from-workload"
-    assert pod_start_env(meta, "0123456789ab", "rig-07")["GC_DEPLOYMENT_NAME"] == "rig-07"
+    assert pod_start_env(meta, "0123456789ab", "job-07")["GC_DEPLOYMENT_NAME"] == "job-07"
 
 
-# --- restart_policy: run the start command again when it exits (#7) ---------
+# --- restart_policy: run the start command again when it exits ---------
 
 
 def _start(tmp_path, command: str, policy: str | None, **extra) -> pathlib.Path:
@@ -212,7 +212,7 @@ def test_the_policy_reaches_the_pod_only_with_a_command():
 @needs_bash
 def test_a_restart_waits_for_what_the_last_run_started_and_kills_nothing(tmp_path, no_strays):
     # Run 1 starts a job in the background and fails at once. The job is left
-    # to finish (a launcher's miner must not be killed) and only then is the
+    # to finish (a launcher's job must not be killed) and only then is the
     # command run again, so two copies never run side by side.
     ws = _start(tmp_path, '(sleep 2; echo job-done >> runs) & echo run >> runs; [ "$(grep -c run runs)" -ge 3 ]',
                 "on-failure")

@@ -1,10 +1,8 @@
 """The host address a model container's port is bound to, and reached on.
 
-4 December 2026: on the RTX 5090 box the agent runs with the host's network
-(`network_mode: host`). It took the default gateway for "the host", as it is
-on a Docker bridge; there it is the LAN's router, so every model start failed
-with "failed to bind host port 172.16.103.1:…: cannot assign requested
-address", 520 times in three days, and the catalog had nowhere to run.
+With host networking (`network_mode: host`) the default gateway is the
+LAN's router, not this machine, so binding a model's port to it fails with
+"failed to bind host port …: cannot assign requested address".
 """
 import pytest
 
@@ -13,7 +11,7 @@ from greencompute_node_agent.domain import inference
 # /proc/net/route: Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
 ROUTE_HEAD = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
 BRIDGE = ROUTE_HEAD + "eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"        # via 172.18.0.1
-HOST_LAN = ROUTE_HEAD + "enp34s0f0\t00000000\t016710AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"  # via 172.16.103.1
+HOST_LAN = ROUTE_HEAD + "eth1\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"  # via 192.0.2.1
 
 
 @pytest.fixture()
@@ -127,7 +125,7 @@ def test_a_container_whose_start_failed_is_removed(monkeypatch):
         ran.append(cmd)
         failed = cmd[:2] == ["docker", "run"]
         return type("R", (), {"returncode": 1 if failed else 0, "stdout": "",
-                              "stderr": "failed to bind host port 172.16.103.1:18649/tcp" if failed else ""})()
+                              "stderr": "failed to bind host port 192.0.2.1:18649/tcp" if failed else ""})()
 
     backend, runtime, artifact = _start(monkeypatch, run)
     with pytest.raises(inference.InferenceRuntimeError, match="docker run failed"):

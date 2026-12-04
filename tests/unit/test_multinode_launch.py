@@ -304,7 +304,7 @@ def test_worker_join_window_matches_the_head_cluster_wait():
 def test_ray_is_bootstrapped_before_use_on_both_roles():
     """vllm/vllm-openai:*-cu130-* (what Blackwell/5090 auto-selects) ships WITHOUT
     ray — not the CLI, not the package. Without a bootstrap the rank dies on a
-    bare `sh: 1: ray: not found` (observed on the 5090 cluster 2026-07-31)."""
+    bare `sh: 1: ray: not found`."""
     for p in (payload(), payload(role="worker", rank=1)):
         script = rewrite(parse_multi_node_params(p))[-1]
         assert "pip install" in script and "ray[default]" in script
@@ -321,7 +321,7 @@ def test_ray_bootstrap_is_a_noop_when_already_present():
 def test_cluster_wait_uses_python3_not_python():
     """The vLLM cu130 image (ubuntu 24.04) has /usr/bin/python3 and NO `python`.
     Bare `python` broke the && chain right after Ray started and the head
-    container exited with no useful error (5090 cluster, 2026-07-31)."""
+    container exited with no useful error."""
     cmd = build_cluster_wait_command(parse_multi_node_params(payload()))
     assert cmd.startswith("python3 -c")
 
@@ -332,8 +332,8 @@ def test_cluster_wait_uses_python3_not_python():
 def test_ray_object_store_is_capped():
     """Ray defaults its object store to ~30% of RAM. On a 512GB box that is
     ~150GB, which won't fit /dev/shm, so Ray spills to /tmp on the small root
-    filesystem, fills it, and the raylet dies mid-startup (5090 cluster,
-    2026-07-31). PP only ships activations, so a few GB is plenty."""
+    filesystem, fills it, and the raylet dies mid-startup. PP only ships
+    activations, so a few GB is plenty."""
     for p in (payload(), payload(role="worker", rank=1)):
         assert "--object-store-memory=" in build_ray_start_command(parse_multi_node_params(p))
 
@@ -353,7 +353,7 @@ def test_set_shm_size_replaces_and_preserves_other_flags():
     assert "-d" in got and got[-2:] == ["--gpus", "all"]  # other flags preserved
 
 
-# --- fd limit + NCCL interface pinning (proven on the 5090 cluster) ------------
+# --- fd limit + NCCL interface pinning ------------
 
 
 def test_containers_raise_the_fd_limit():
@@ -369,7 +369,7 @@ def test_nccl_and_gloo_are_pinned_to_the_cluster_nic():
     """With host networking NCCL/Gloo otherwise enumerate docker0 and every br-*
     bridge (172.x, not routable between hosts) and die with "unhandled system
     error". Gloo also rejects NCCL's ^exclude syntax, so a real NAME is needed."""
-    snippet = build_nic_pin_command("172.16.106.12")
+    snippet = build_nic_pin_command("192.0.2.12")
     assert "NCCL_SOCKET_IFNAME=$GC_NIC" in snippet
     assert "GLOO_SOCKET_IFNAME=$GC_NIC" in snippet
     assert "NCCL_IB_DISABLE=1" in snippet

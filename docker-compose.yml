@@ -47,7 +47,7 @@ services:
       GREENCOMPUTE_PERFORMANCE_SCORE: "${GREENCOMPUTE_PERFORMANCE_SCORE:-1.0}"
       GREENCOMPUTE_GPU_SPLIT_UNITS: "${GREENCOMPUTE_GPU_SPLIT_UNITS:-100}"
       # Auth
-      GREENCOMPUTE_AUTH_MODE: "${GREENCOMPUTE_AUTH_MODE:-hmac}"
+      GREENCOMPUTE_AUTH_MODE: "${GREENCOMPUTE_AUTH_MODE:-hotkey}"
       GREENCOMPUTE_COLDKEY_NAME: "${GREENCOMPUTE_COLDKEY_NAME:-}"
       GREENCOMPUTE_HOTKEY_NAME: "${GREENCOMPUTE_HOTKEY_NAME:-default}"
       # Backends
@@ -61,12 +61,12 @@ services:
       GREENCOMPUTE_SECURITY_TIER: "${GREENCOMPUTE_SECURITY_TIER:-standard}"
       GREENCOMPUTE_ATTESTATION_ENABLED: "${GREENCOMPUTE_ATTESTATION_ENABLED:-false}"
       # Workload kinds
-      GREENCOMPUTE_SUPPORTED_WORKLOAD_KINDS: "${GREENCOMPUTE_SUPPORTED_WORKLOAD_KINDS:-inference,pod,vm}"
+      GREENCOMPUTE_SUPPORTED_WORKLOAD_KINDS: "${GREENCOMPUTE_SUPPORTED_WORKLOAD_KINDS:-inference,pod}"
       # Free-form node labels, "k=v,k2=v2". Distributed (multi-node) inference
       # needs cluster_ip (the address PEER NODES use to reach this box on the
       # cluster fabric — not the public IP), interconnect_domain (which boxes
       # share a fabric) and interconnect_gbps. Example:
-      #   cluster_ip=172.16.10.24,interconnect_domain=rack-1,interconnect_gbps=10
+      #   cluster_ip=192.0.2.24,interconnect_domain=rack-1,interconnect_gbps=10
       GREENCOMPUTE_NODE_LABELS: "${GREENCOMPUTE_NODE_LABELS:-}"
       # vLLM image override (per-host, useful when GPU/driver combos differ).
       # Leave blank to let node-agent auto-pick from nvidia-smi at startup.
@@ -106,7 +106,7 @@ services:
     # The node-agent opens many fds (docker subprocess pipes per container op,
     # HF cache, urllib sockets, JSON state). Under load the default container
     # nofile limit can be exhausted -> docker run/inspect/logs failures that
-    # masquerade as deploy errors. Codifies the 5090 hand-fix.
+    # masquerade as deploy errors.
     ulimits:
       nofile:
         soft: 1048576

@@ -2,10 +2,10 @@
 host-side through docker (the node can't reach its own public IP: NAT
 hairpin), one non-blocking look per reconcile tick.
 
-External API user, 2026-10: pods were reported ready while apt-get was
-still installing openssh-server (a 90 s timeout that then reported ready
-anyway), and the check matched "sshd" anywhere in the process list, which
-the set-up steps (`mkdir -p /run/sshd`, `sed … sshd_config`) also do.
+Without this, a pod could be reported ready while apt-get was still
+installing openssh-server, and a check matching "sshd" anywhere in the
+process list would also match the set-up steps (`mkdir -p /run/sshd`,
+`sed … sshd_config`).
 """
 import shutil
 import subprocess
@@ -249,7 +249,7 @@ def test_a_backend_without_ssh_reports_ready_directly():
     assert update.state == DeploymentState.READY
 
 
-# --- the pod's SSH host keys go out with the ready report (request #9) --------
+# --- the pod's SSH host keys go out with the ready report --------
 
 ED = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFDpfaWJh7dYs3/G3VaELhN36Tj0pY7oUj+Afdy7rk93"
 EC = ("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEbBtMZtLYqFI5v+Dgiy8Hpi5QQd"

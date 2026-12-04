@@ -1,5 +1,5 @@
-"""Run a command in a renter's pod without SSH (external API user, request
-#32: updating the miner on every card meant logging in to each one).
+"""Run a command in a renter's pod without SSH (for example to update software
+in many pods without logging in to each one).
 
 As root, with `sh -c`, from /workspace. The renter is root in the pod over
 SSH anyway, so this gives nothing SSH doesn't.

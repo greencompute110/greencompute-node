@@ -1,6 +1,5 @@
 """An interactive shell in a renter's pod, for the website's terminal
-(request #34: "Setting up SSH keys is the hardest step for anyone
-non-technical").
+(a shell without having to set up SSH keys).
 
 `docker exec -it` as root, from /workspace, under a pseudo-terminal of our
 own, so the pod gets a real terminal (colours, line editing, vim) whose size

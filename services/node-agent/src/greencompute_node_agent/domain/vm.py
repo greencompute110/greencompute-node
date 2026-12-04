@@ -1,4 +1,8 @@
-"""VM lifecycle management — StubVMBackend and FirecrackerVMBackend."""
+"""VM lifecycle management — StubVMBackend and FirecrackerVMBackend.
+
+Both are placeholders: neither boots a VM, and the agent fails VM leases
+(services._start_vm_runtime) instead of using them to serve VM rentals.
+"""
 
 from __future__ import annotations
 
@@ -38,7 +42,8 @@ class VMBackend:
 
 
 class StubVMBackend(VMBackend):
-    """Stub VM backend for development/testing — returns realistic-looking VM state."""
+    """Placeholder for development: records a VM without starting one. Not used
+    to serve VM rentals."""
 
     def __init__(self, *, backend_name: str = "stub-vm-backend") -> None:
         self.backend_name = backend_name
@@ -85,7 +90,7 @@ class StubVMBackend(VMBackend):
 
 
 class FirecrackerVMBackend(VMBackend):
-    """Firecracker microVM backend (requires firecracker binary on the host)."""
+    """Placeholder: checks the firecracker binary only and does not boot a VM yet."""
 
     def __init__(
         self,

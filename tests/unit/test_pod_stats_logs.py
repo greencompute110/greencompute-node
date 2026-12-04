@@ -1,5 +1,4 @@
-"""GPU stats per card and a pod's recent output (request #17: "the only way
-to check a card's health is to SSH in and run nvidia-smi")."""
+"""GPU stats per card and a pod's recent output, without SSH."""
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -75,12 +74,12 @@ def test_logs_are_the_last_lines_of_each_source(monkeypatch):
     def tail(cmd, **kw):
         calls.append((cmd, kw))
         if cmd[1] == "exec":
-            return "".join(f"hashrate {i}\n" for i in range(500)).encode(), True
-        return b"[greencompute] SSH ready on port 22\nminer started\n", True
+            return "".join(f"step {i}\n" for i in range(500)).encode(), True
+        return b"[greencompute] SSH ready on port 22\njob started\n", True
     monkeypatch.setattr(pod_logs, "bounded_tail", tail)
     out = pod_logs.collect_pod_logs("c1", lines=3)
-    assert out["command_log"] == "hashrate 497\nhashrate 498\nhashrate 499"
-    assert out["container_log"] == "[greencompute] SSH ready on port 22\nminer started"
+    assert out["command_log"] == "step 497\nstep 498\nstep 499"
+    assert out["container_log"] == "[greencompute] SSH ready on port 22\njob started"
     assert out["command_log_note"] is None and out["container_log_note"] is None
     exec_call, logs_call = calls
     # As root, whatever the image's USER; only the end of the file.
@@ -159,7 +158,7 @@ def test_bounded_output_can_include_stderr():
     assert pod_module.bounded_output(["sh", "-c", "echo out; echo err >&2"], limit=100, timeout=5) == b"out\n"
 
 
-# --- running a command in a pod (request #32) ---------------------------------
+# --- running a command in a pod ---------------------------------
 
 from greencompute_node_agent.domain import pod_exec  # noqa: E402
 

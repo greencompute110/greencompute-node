@@ -165,7 +165,7 @@ DISTRIBUTED_SHM_SIZE = "32g"
 # is 1024. On a 256-CPU box the raylet exhausts it during vLLM startup and stops
 # accepting connections; vLLM then reports the misleading "Failed to get the
 # system config from raylet because it is dead" while raylet.err fills with
-# "File descriptor limit reached. Retrying." (5090 cluster, 2026-07-31).
+# "File descriptor limit reached. Retrying."
 DISTRIBUTED_NOFILE = "65536:524288"
 
 # Finds the NIC carrying an address on the cluster subnet. NCCL and Gloo must be
@@ -287,7 +287,7 @@ def build_worker_entrypoint(params: MultiNodeParams) -> list[str]:
     head has to pull its image and load a multi-GB model before its Ray is even
     up. Failing fast made the worker exit, which the reconciler read as a dead
     rank and rebuilt the replica, so head and worker thrashed and neither ever
-    came up (observed on the fleet 2026-07-30). Retrying over the same window
+    came up. Retrying over the same window
     the head uses for its cluster-wait makes bring-up order-independent.
 
     `--block` then keeps PID 1 alive; when the head tears down, the worker's Ray

@@ -51,7 +51,7 @@ class GpuAllocator:
 
     def allocated_devices(self) -> set[int]:
         """All device indices currently assigned to GreenCompute runtimes.
-        Used to tell OUR usage apart from a co-tenant/squatter's when
+        Used to tell OUR usage apart from another process's when
         cross-checking nvidia-smi."""
         with self._lock:
             used: set[int] = set()
@@ -65,9 +65,9 @@ class GpuAllocator:
         """Allocate gpu_count devices. Returns sorted list of device IDs.
 
         `avoid` is a set of device indices to treat as unavailable even though
-        GreenCompute hasn't allocated them — used to skip GPUs a
-        NON-GreenCompute process (co-tenant / crypto squatter) is physically
-        using, so we never place a customer onto a stolen card.
+        GreenCompute hasn't allocated them — used to skip GPUs a process
+        outside Green Compute is using (per nvidia-smi), so work is never
+        placed on a busy card.
 
         Raises GpuAllocationError if not enough usable GPUs are free.
         """
@@ -103,7 +103,7 @@ class GpuAllocator:
     def allocate_specific(self, deployment_id: str, devices: list[int]) -> list[int]:
         """Reserve EXACTLY these device indices for a deployment.
 
-        Used when RESUMING a pod (ORCH-H3): the pod's container is pinned to its
+        Used when RESUMING a pod: the pod's container is pinned to its
         ORIGINAL `--gpus` devices, so it must come back on those same cards — not
         an arbitrary free[:n] slice. Raises GpuAllocationError if any requested
         device is in use by ANOTHER deployment (devices already attributed to

@@ -1,8 +1,7 @@
 """The pod entrypoint must hand the image's environment to SSH sessions.
 
-Reported by an external tester: on the PyTorch/conda image, `/opt/conda` existed
-but was not on PATH after SSHing in, so the pod looked like bare Ubuntu and they
-assumed the image was broken. sshd builds each session's environment from
+Without this, on the PyTorch/conda image `/opt/conda` existed but was not on
+PATH after SSHing in, so the pod looked like bare Ubuntu. sshd builds each session's environment from
 scratch; `persist_image_env` snapshots the container's start-up environment into
 the two files sshd sessions do read.
 

@@ -1,4 +1,4 @@
-"""GPU/hardware telemetry with GPU split accounting."""
+"""GPU/hardware telemetry with GPU split accounting. Not used by the agent."""
 
 from __future__ import annotations
 
@@ -30,7 +30,8 @@ class TelemetrySnapshot(BaseModel):
 
 
 class TelemetryAgent:
-    """Collects GPU and system metrics. Falls back to mock if nvidia-smi unavailable."""
+    """Collects GPU and system metrics. Falls back to mock if nvidia-smi unavailable.
+    Not used by the agent."""
 
     def __init__(self, *, gpu_count: int = 1, vram_gb_per_gpu: int = 80) -> None:
         self.gpu_count = gpu_count

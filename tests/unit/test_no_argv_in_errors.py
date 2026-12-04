@@ -1,8 +1,8 @@
 """A failed `docker run` never puts its command line in the error text: its
 argv holds every `-e VAR=value` (the renter's environment and secrets,
 HF_TOKEN, AUTHORIZED_KEYS), and the text becomes the deployment's last_error,
-event and webhook (external review, Nov 2026: a first pull of a large image
-can pass the 600 s timeout, and str(TimeoutExpired) is the whole argv)."""
+event and webhook (a first pull of a large image can pass the 600 s
+timeout, and str(TimeoutExpired) is the whole argv)."""
 import subprocess
 from types import SimpleNamespace
 

@@ -33,7 +33,9 @@ jobs:
 
       # fastapi + httpx: the terminal route's tests drive it with the
       # FastAPI test client; uvicorn: the inference proxy's run under a real
-      # server (they skip without them, so keep them here).
+      # server (they skip without them, so keep them here). tools/ holds the
+      # tests of gc_commit.py (the on-chain capacity tool), which need
+      # substrate-interface.
       - name: Unit tests
         working-directory: greencompute-node
-        run: uv run --no-project --python 3.12 --with pytest --with pydantic --with fastapi --with httpx --with uvicorn pytest tests -q
+        run: uv run --no-project --python 3.12 --with pytest --with pydantic --with fastapi --with httpx --with uvicorn --with substrate-interface pytest tests tools -q

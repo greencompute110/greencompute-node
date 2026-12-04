@@ -1,4 +1,4 @@
-"""Concurrency regression tests for the 2026-06-10 review finding:
+"""Concurrency regression tests:
 repository.runtimes and gpu_allocator._allocations were read/mutated from
 the heartbeat loop, the worker loop, and FastAPI sync routes with no lock —
 a reconcile mutating the dict mid-heartbeat-iteration raised

@@ -4,8 +4,10 @@
 
 Each GPU provider has its own miner hotkey on the subnet. That hotkey states
 on chain how many GPUs it has, in the chain's Commitments pallet. The subnet
-owner's validator audits what is stated against what it measures and the
-contracts it holds, and publishes the result; anyone can read both.
+owner's validator audits what is stated against what the machines connected
+to the network report (signed by their hotkey) and the contracts on file, and
+publishes the result; anyone can read both. See greencompute-audit for what
+can and cannot be checked from outside.
 
 This tool is run by whoever holds the miner hotkey: the provider, or the
 subnet owner for a provider it runs. Green Compute's servers never hold these
