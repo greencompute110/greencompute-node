@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
+from http.client import HTTPException
 from urllib import request
 from urllib.error import HTTPError, URLError
 
@@ -498,7 +499,7 @@ class ProcessInferenceBackend(InferenceBackend):
         try:
             with request.urlopen(req, timeout=5.0) as response:  # noqa: S310
                 return json.loads(response.read().decode())
-        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (OSError, HTTPException, json.JSONDecodeError) as exc:
             raise InferenceRuntimeError(
                 f"runtime request failed for {path}: {exc}",
                 failure_class=failure_class,
@@ -1200,8 +1201,14 @@ class DockerInferenceBackend(InferenceBackend):
                     if resp.status == 200:
                         logger.info("vLLM healthy for %s after %.0fs", runtime.deployment_id, time.time() - (deadline - self.health_timeout_seconds))
                         return
-            except (HTTPError, URLError, TimeoutError) as exc:
-                last_error = str(exc)
+            except (OSError, HTTPException) as exc:
+                # Not serving yet, whatever shape that takes. Where the port is
+                # published on loopback (an agent on the host's network), a
+                # connection is accepted and then reset until the server
+                # listens: a ConnectionResetError from the read, which urllib
+                # does not wrap. It once escaped this wait and failed every
+                # model start two seconds in.
+                last_error = str(exc) or type(exc).__name__
             time.sleep(check_interval)
         # Timeout with the container still running (the common slow-OOM / wedged
         # -load case) — the exited-path logs grab above never fired, so the

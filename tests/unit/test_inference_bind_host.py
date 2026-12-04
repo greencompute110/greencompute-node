@@ -60,3 +60,44 @@ def test_an_agent_in_a_container_with_the_hosts_network_uses_loopback_not_the_ro
 def test_the_address_can_be_set_outright(box):
     assert box(in_docker=True, sees_docker0=False, routes=BRIDGE, override=" 10.1.2.3 ") == "10.1.2.3"
     assert box(in_docker=True, sees_docker0=True, routes=HOST_LAN, override="") == "127.0.0.1"
+
+
+# ---------------------------------------------------------------- waiting for the model to answer
+
+def test_a_reset_connection_while_the_model_starts_is_not_a_failure(monkeypatch):
+    """With the port published on loopback, a connection made before the
+    server listens is accepted and then reset. That is "not ready yet": the
+    wait goes on until the model answers."""
+    from http.client import RemoteDisconnected
+
+    from greencompute_node_agent.domain.inference import DockerInferenceBackend
+    from greencompute_protocol import UnifiedRuntimeRecord, WorkloadKind
+
+    answers = [ConnectionResetError(104, "Connection reset by peer"), RemoteDisconnected("closed"),
+               ConnectionRefusedError(111, "refused"), TimeoutError("timed out"), "ok"]
+    calls = []
+
+    class Healthy:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return Healthy()
+
+    monkeypatch.setattr(inference.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(inference.time, "sleep", lambda s: None)
+    backend = DockerInferenceBackend(default_image="vllm", health_timeout_seconds=60.0)
+    runtime = UnifiedRuntimeRecord(deployment_id="d1", workload_id="w1", hotkey="h", node_id="n",
+                                   workload_kind=WorkloadKind.INFERENCE, model_identifier="m",
+                                   runtime_url="http://127.0.0.1:18649")
+    backend._wait_for_health(runtime)
+    assert calls == ["http://127.0.0.1:18649/health"] * 5
