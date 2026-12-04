@@ -967,7 +967,43 @@ class DockerInferenceBackend(InferenceBackend):
             # GPUs with no deployment behind them.
             self.stop_runtime(runtime)
             raise
+        self._warm_up(runtime)
         return runtime
+
+    def _warm_up(self, runtime: UnifiedRuntimeRecord) -> None:
+        """One tiny completion before the model is reported ready.
+
+        vLLM answers /health as soon as it listens, but the first request to
+        a freshly loaded model is slow: 38 seconds on both catalog models on
+        4 December 2026, against 0.3 seconds for the second. Reported ready
+        before that, a model failed the validator's first probe of it (a 30
+        second timeout) every time it started, and made its first customer
+        wait. So the slow first request is ours.
+
+        Best effort: whatever goes wrong here (a model with no chat
+        template, a timeout), the model is healthy and is reported ready as
+        it always was."""
+        timeout = float(os.getenv("GREENCOMPUTE_INFERENCE_WARMUP_TIMEOUT_SECONDS", "180"))
+        if timeout <= 0:
+            return
+        started = time.time()
+        try:
+            with request.urlopen(f"{runtime.runtime_url}/v1/models", timeout=10.0) as resp:  # noqa: S310
+                models = (json.loads(resp.read()) or {}).get("data") or []
+            body = json.dumps({
+                "model": models[0]["id"],
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 1,
+            }).encode()
+            req = request.Request(  # noqa: S310
+                f"{runtime.runtime_url}/v1/chat/completions", data=body,
+                headers={"Content-Type": "application/json"}, method="POST")
+            with request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+                resp.read()
+            logger.info("vLLM warmed up for %s in %.0fs", runtime.deployment_id, time.time() - started)
+        except Exception as exc:  # noqa: BLE001 - never fail a healthy model over its warm-up
+            logger.warning("vLLM warm-up for %s did not finish after %.0fs (%s); reporting it ready as it is",
+                           runtime.deployment_id, time.time() - started, str(exc) or type(exc).__name__)
 
     def _container_running(self, container_id: str | None) -> bool:
         if not container_id:
