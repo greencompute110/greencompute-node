@@ -7,6 +7,8 @@ import logging
 
 from fastapi import HTTPException, status
 
+from greencompute_node_agent.transport import call_pass
+
 logger = logging.getLogger(__name__)
 
 # Warn-once flags so a misconfigured node logs its auth posture without spamming.
@@ -43,6 +45,9 @@ def validate_auth(header: str | None, cfg, *, sensitive: bool) -> None:
           shared secret is rolled out to both the nodes and the gateway. After
           that it is enforced like everything else.
     """
+    # A signed call pass the middleware has already checked for this request.
+    if header and hmac.compare_digest(header, call_pass.LOCAL_PASS):
+        return
     expected = effective_agent_secret(cfg)
     if expected is not None:
         if not header or not hmac.compare_digest(header, expected):
@@ -51,6 +56,12 @@ def validate_auth(header: str | None, cfg, *, sensitive: bool) -> None:
                 detail="invalid or missing auth header",
             )
         return
+    if call_pass.passes_configured():
+        # Signed passes are this machine's only credential: nothing else gets in.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid or missing auth header",
+        )
 
     if sensitive:
         if not _warned["closed"]:

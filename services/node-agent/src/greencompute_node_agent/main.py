@@ -14,6 +14,7 @@ from greencompute_protocol import Heartbeat, MinerRegistration, WorkloadKind
 from greencompute_node_agent.application.services import NodeAgentService
 from greencompute_node_agent.config import load_settings
 from greencompute_node_agent.transport.routes import router, set_service
+from greencompute_node_agent.transport.call_pass import CallPassMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +159,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(router)
+app.add_middleware(CallPassMiddleware)
 
 
 @app.get("/healthz")

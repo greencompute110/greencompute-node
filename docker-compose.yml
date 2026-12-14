@@ -35,6 +35,12 @@ services:
       # inference/stats routes; the /agent/v1/* control routes fail closed when it
       # (and AGENT/COMPUTE) is unset.
       GREENCOMPUTE_INFERENCE_AUTH_SECRET: "${GREENCOMPUTE_INFERENCE_AUTH_SECRET:-}"
+      # The gateway's public key: with it set, the gateway's calls are accepted
+      # by their signed pass (made for this machine, one request, one minute).
+      # Leave the secret above empty once the key is set, and passes become
+      # the only way in.
+      GREENCOMPUTE_GATEWAY_PUBLIC_KEY: "${GREENCOMPUTE_GATEWAY_PUBLIC_KEY:-}"
+      GREENCOMPUTE_NODE_CALL_AUDIENCES: "${GREENCOMPUTE_NODE_CALL_AUDIENCES:-}"
       GREENCOMPUTE_MINER_API_BASE_URL: "${GREENCOMPUTE_MINER_API_BASE_URL:-http://127.0.0.1:8007}"
       GREENCOMPUTE_MINER_VALIDATOR_URL: "${GREENCOMPUTE_MINER_VALIDATOR_URL}"
       GREENCOMPUTE_MINER_NODE_ID: "${GREENCOMPUTE_MINER_NODE_ID:-node-01}"
