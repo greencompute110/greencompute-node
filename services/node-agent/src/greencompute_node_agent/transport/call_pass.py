@@ -16,6 +16,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -244,3 +245,13 @@ class CallPassMiddleware:
             return await receive()
 
         return await self.app(scope, replay, send)
+
+
+def local_caller(request) -> bool:
+    """True when the request comes from this machine itself (loopback)."""
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", None) or ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False

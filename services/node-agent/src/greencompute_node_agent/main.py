@@ -7,13 +7,13 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, status
 
 from greencompute_protocol import Heartbeat, MinerRegistration, WorkloadKind
 
 from greencompute_node_agent.application.services import NodeAgentService
 from greencompute_node_agent.config import load_settings
-from greencompute_node_agent.transport.call_pass import CallPassMiddleware, apply_settings_file
+from greencompute_node_agent.transport.call_pass import CallPassMiddleware, apply_settings_file, local_caller
 from greencompute_node_agent.transport.routes import router, set_service
 
 logger = logging.getLogger(__name__)
@@ -158,6 +158,10 @@ app = FastAPI(
     version="0.1.0",
     description="Unified GPU node agent — inference, pod, and VM workloads.",
     lifespan=lifespan,
+    # The agent serves its own machine and the gateway, not browsers.
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 app.include_router(router)
 app.add_middleware(CallPassMiddleware)
@@ -178,13 +182,15 @@ def liveness() -> dict:
 
 
 @app.get("/readyz")
-def readiness() -> dict:
+def readiness(request: Request) -> dict:
     payload: dict = {
         "status": "ok",
         "service": settings.service_name,
         "bootstrapped": bool(_worker_state["bootstrapped"]) if settings.bootstrap_miner else True,
     }
-    if settings.enable_background_workers:
+    # Worker and workload detail is for the machine itself; other callers get
+    # the status alone.
+    if settings.enable_background_workers and local_caller(request):
         payload["workers_enabled"] = True
         payload["worker_running"] = bool(_worker_state["running"])
         payload["worker_last_iteration"] = _worker_state["last_iteration"]

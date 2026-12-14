@@ -231,3 +231,18 @@ def test_a_restart_takes_these_settings_from_the_env_file(tmp_path, monkeypatch)
     assert os.environ["GREENCOMPUTE_NODE_CALL_AUDIENCES"] == "a:1, b:2"
     assert os.environ["GREENCOMPUTE_MINER_HOTKEY"] == "unchanged"
     assert call_pass.apply_settings_file(str(tmp_path / "missing")) == []
+
+
+def test_local_caller_is_loopback_only():
+    from types import SimpleNamespace
+
+    def request(host):
+        return SimpleNamespace(client=SimpleNamespace(host=host) if host is not None else None)
+
+    assert call_pass.local_caller(request("127.0.0.1"))
+    assert call_pass.local_caller(request("::1"))
+    assert not call_pass.local_caller(request("203.0.113.7"))
+    assert not call_pass.local_caller(request("172.17.0.1"))
+    assert not call_pass.local_caller(request("testclient"))
+    assert not call_pass.local_caller(request(""))
+    assert not call_pass.local_caller(request(None))
