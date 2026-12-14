@@ -40,6 +40,40 @@ _seen: dict[str, float] = {}
 _last_warning: dict[str, float] = {}
 
 
+# Settings a restart applies: a container's own environment is fixed when it
+# is created, so these are read again from the .env beside the agent.
+RESTART_SETTINGS = (
+    "GREENCOMPUTE_GATEWAY_PUBLIC_KEY",
+    "GREENCOMPUTE_NODE_CALL_AUDIENCES",
+    "GREENCOMPUTE_INFERENCE_AUTH_SECRET",
+)
+
+
+def apply_settings_file(path: str = ".env") -> list[str]:
+    """Take RESTART_SETTINGS from `path` when it has them (the file wins,
+    an empty value included). Returns the names taken."""
+    taken = []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return taken
+    for line in lines:
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        name, equals, value = line.partition("=")
+        name = name.strip()
+        if not equals or name not in RESTART_SETTINGS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ[name] = value
+        taken.append(name)
+    return taken
+
+
 class PassRefused(Exception):
     """The pass is not good for this request; str() says why."""
 

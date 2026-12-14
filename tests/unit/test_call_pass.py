@@ -207,3 +207,27 @@ def test_machine_without_key_or_secret_keeps_its_old_behaviour(monkeypatch):
     client = app_with(NO_SECRET)
     assert client.get("/healthz/d1").status_code == 200
     assert client.post("/pods/d1/exec", json={"command": "id"}).status_code == 503
+
+
+def test_a_restart_takes_these_settings_from_the_env_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("GREENCOMPUTE_INFERENCE_AUTH_SECRET", "baked-into-the-container")
+    monkeypatch.setenv("GREENCOMPUTE_MINER_HOTKEY", "unchanged")
+    monkeypatch.delenv("GREENCOMPUTE_GATEWAY_PUBLIC_KEY")
+    monkeypatch.setenv("GREENCOMPUTE_NODE_CALL_AUDIENCES", "")
+    env = tmp_path / ".env"
+    env.write_text(
+        "# comment\n"
+        "GREENCOMPUTE_MINER_HOTKEY=from-the-file\n"
+        "export GREENCOMPUTE_GATEWAY_PUBLIC_KEY=\"abc=\"\n"
+        "GREENCOMPUTE_INFERENCE_AUTH_SECRET=\n"
+        "GREENCOMPUTE_NODE_CALL_AUDIENCES = 'a:1, b:2'\n"
+        "not a setting line\n"
+    )
+    import os
+    taken = call_pass.apply_settings_file(str(env))
+    assert sorted(taken) == sorted(call_pass.RESTART_SETTINGS)
+    assert os.environ["GREENCOMPUTE_GATEWAY_PUBLIC_KEY"] == "abc="
+    assert os.environ["GREENCOMPUTE_INFERENCE_AUTH_SECRET"] == ""
+    assert os.environ["GREENCOMPUTE_NODE_CALL_AUDIENCES"] == "a:1, b:2"
+    assert os.environ["GREENCOMPUTE_MINER_HOTKEY"] == "unchanged"
+    assert call_pass.apply_settings_file(str(tmp_path / "missing")) == []
