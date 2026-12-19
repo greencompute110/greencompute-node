@@ -417,7 +417,11 @@ class NodeAgentService:
                     )
                     self._terminate_runtime(existing, reason="stuck_retry", report=False)
                     self.repository.remove_runtime(lease.deployment_id)
+                elif self._placed_here_again(existing, lease_status):
+                    logger.info("deployment %s is placed on this machine again — starting it", lease.deployment_id)
+                    self.repository.remove_runtime(lease.deployment_id)
                 else:
+                    self._answer_waiting_lease(existing, lease_status)
                     continue  # Already completed (ready/failed/terminated)
             try:
                 self._reconcile_workload(lease)
@@ -491,6 +495,56 @@ class NodeAgentService:
                     continue
                 logger.info("terminating orphaned runtime %s (status=%s)", deployment_id, runtime.status)
                 self._terminate_runtime(runtime, reason="lease_expired", report=False)
+
+    #: Lease states in which the control plane is waiting for this machine to
+    #: start the deployment.
+    _LEASE_WAITING = frozenset({"assigned", "activating"})
+    #: How long a running runtime's lease may keep waiting before READY goes again.
+    _READY_AGAIN_EVERY = timedelta(seconds=60)
+
+    def _placed_here_again(self, runtime: UnifiedRuntimeRecord, lease_status: str) -> bool:
+        """True when the lease waits for a start and this machine took the
+        runtime down as no longer its own (nothing was reported then): the
+        control plane has since placed the deployment here again, and without
+        a fresh start it would wait until the lease ran out. A runtime that
+        was ended and reported (a stop the user asked for) never restarts."""
+        return (
+            runtime.status == "terminated"
+            and lease_status in self._LEASE_WAITING
+            and bool(runtime.metadata.get("local_teardown"))
+        )
+
+    def _answer_waiting_lease(self, runtime: UnifiedRuntimeRecord, lease_status: str, *,
+                              now: datetime | None = None) -> None:
+        """A runtime that is running while its lease still waits for a start:
+        the control plane placed the deployment here again while it was
+        running, or never took the first report. READY is sent again once the
+        lease has waited _READY_AGAIN_EVERY, then at that pace. The first
+        sighting only starts the clock, so a report sent a moment ago is not
+        repeated."""
+        since = runtime.metadata.get("lease_waiting_since")
+        if runtime.status != "ready" or lease_status not in self._LEASE_WAITING:
+            if since:
+                self.repository.upsert_runtime(runtime.model_copy(update={
+                    "metadata": {k: v for k, v in runtime.metadata.items() if k != "lease_waiting_since"}}))
+            return
+        if runtime.metadata.get("pending_report"):
+            return  # a report is already on its way (_resend_pending_reports)
+        now = now or _utcnow()
+        due = False
+        if since:
+            try:
+                due = now - datetime.fromisoformat(since) >= self._READY_AGAIN_EVERY
+            except ValueError:
+                due = True
+            if not due:
+                return
+        runtime = runtime.model_copy(update={"metadata": {**runtime.metadata, "lease_waiting_since": now.isoformat()}})
+        self.repository.upsert_runtime(runtime)
+        if due:
+            logger.warning("runtime %s is running but its lease is still %s — reporting it ready again",
+                           runtime.deployment_id, lease_status)
+            self._report_deployment_ready(runtime)
 
     #: How often a runtime without a lease is checked with the control plane.
     _GONE_CHECK_EVERY = timedelta(seconds=60)
@@ -1177,10 +1231,16 @@ class NodeAgentService:
         except Exception:
             logger.exception("backend cleanup failed for %s", runtime.deployment_id)
 
+        # A teardown that isn't reported leaves its reason on the record: the
+        # control plane may place the deployment here again (_placed_here_again).
+        metadata = {k: v for k, v in runtime.metadata.items() if k not in ("local_teardown", "lease_waiting_since")}
+        if not report:
+            metadata["local_teardown"] = reason
         runtime = runtime.model_copy(update={
             "status": "terminated",
             "current_stage": "terminated",
             "updated_at": _utcnow(),
+            "metadata": metadata,
         })
         self.repository.upsert_runtime(runtime)
         if report:
